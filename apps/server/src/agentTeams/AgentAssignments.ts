@@ -3,11 +3,14 @@ import {
   AgentAssignment,
   AgentAssignmentId,
   type AgentAssignmentOutcome,
+  AgentAssignmentSuspension,
+  AgentAssignmentSuspensionId,
   AgentTask,
   AgentTaskDelivery,
   AgentTaskId,
   ClaimAgentAssignment,
   CreateAgentTask,
+  type RequestAgentAssignmentSuspension,
 } from "@t3tools/contracts/agentAssignment";
 import { AgentTeamId } from "@t3tools/contracts/agentProfile";
 import {
@@ -48,6 +51,9 @@ const rejections = {
   thread_busy: "The agent's thread is busy.",
   assignment_conflict: "The task, agent or write repository is already assigned.",
   assignment_unavailable: "The assignment is missing or already settled.",
+  assignment_run_changed: "The requested run is no longer active for this assignment.",
+  suspension_conflict: "The assignment already has a pending suspension request.",
+  suspension_unavailable: "The manual suspension request is unavailable.",
   resource_conflict: "The assignment cannot be linked to these resources.",
   workspace_changed: "The thread is no longer in the workspace reserved for this assignment.",
   workspace_in_use: "The assignment workspace is still in use.",
@@ -123,6 +129,17 @@ export class AgentAssignments extends Context.Service<
     readonly getAssignment: (
       id: AgentAssignmentId,
     ) => Effect.Effect<Option.Option<AgentAssignment>, AssignmentError>;
+    readonly getPendingSuspension: (
+      id: AgentAssignmentId,
+    ) => Effect.Effect<Option.Option<AgentAssignmentSuspension>, AssignmentError>;
+    readonly requestSuspension: (
+      input: RequestAgentAssignmentSuspension,
+    ) => Effect.Effect<AgentAssignmentSuspension, AssignmentError>;
+    readonly withdrawManualSuspension: (input: {
+      readonly assignmentId: AgentAssignmentId;
+      readonly id: AgentAssignmentSuspensionId;
+      readonly actor: string;
+    }) => Effect.Effect<AgentAssignmentSuspension, AssignmentError>;
     readonly getLaunch: (
       id: AgentAssignmentId,
     ) => Effect.Effect<AgentAssignmentLaunch, AssignmentError>;
@@ -178,6 +195,30 @@ const make = Effect.gen(function* () {
       result: Schema.NullOr(resultJson),
     }),
     execute: (id) => sql`SELECT ${assignmentColumns} FROM agent_assignments WHERE id = ${id}`,
+  });
+  const suspensionColumns = sql`
+    suspension.id, suspension.assignment_id AS "assignmentId", suspension.run_id AS "runId",
+    suspension.reason, suspension.requested_by AS "requestedBy",
+    suspension.requested_at AS "requestedAt", suspension.checkpoint_deadline_at AS "checkpointDeadlineAt",
+    suspension.withdrawn_at AS "withdrawnAt", suspension.withdrawn_by AS "withdrawnBy"
+  `;
+  const findSuspension = SqlSchema.findOneOption({
+    Request: AgentAssignmentSuspensionId,
+    Result: AgentAssignmentSuspension,
+    execute: (id) => sql`
+      SELECT ${suspensionColumns} FROM agent_assignment_suspensions AS suspension
+      WHERE suspension.id = ${id}
+    `,
+  });
+  const findPendingSuspension = SqlSchema.findOneOption({
+    Request: AgentAssignmentId,
+    Result: AgentAssignmentSuspension,
+    execute: (id) => sql`
+      SELECT ${suspensionColumns} FROM agent_assignment_suspensions AS suspension
+      JOIN agent_assignments AS assignment ON assignment.id = suspension.assignment_id
+      WHERE assignment.id = ${id} AND assignment.settled_at IS NULL
+        AND assignment.run_id = suspension.run_id AND suspension.withdrawn_at IS NULL
+    `,
   });
   const findTask = SqlSchema.findOneOption({
     Request: AgentTaskId,
@@ -450,6 +491,88 @@ const make = Effect.gen(function* () {
     Effect.mapError(assignmentError),
   );
 
+  const requestSuspension = Effect.fn("AgentAssignments.requestSuspension")(
+    function* (input: RequestAgentAssignmentSuspension) {
+      const { id, assignmentId, runId, reason, requestedBy } = input;
+      const existing = Option.getOrUndefined(yield* findSuspension(id));
+      if (existing) {
+        if (
+          existing.assignmentId !== assignmentId ||
+          existing.runId !== runId ||
+          existing.reason !== reason ||
+          existing.requestedBy !== requestedBy
+        ) {
+          return yield* new AgentAssignmentRejected({ reason: "identity_conflict" });
+        }
+        return existing;
+      }
+
+      const assignment = yield* requireAssignment(assignmentId);
+      if (assignment.settledAt !== null || assignment.runId !== runId) {
+        return yield* new AgentAssignmentRejected({ reason: "assignment_run_changed" });
+      }
+      const run = yield* sql`
+        SELECT 1 FROM orchestration_v2_projection_runs
+        WHERE run_id = ${runId} AND thread_id = ${assignment.threadId}
+          AND status IN ${sql.in(ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES)}
+      `;
+      if (run.length === 0) {
+        return yield* new AgentAssignmentRejected({ reason: "assignment_run_changed" });
+      }
+
+      const now = yield* DateTime.now;
+      const requestedAt = DateTime.formatIso(now);
+      const checkpointDeadlineAt = DateTime.formatIso(DateTime.add(now, { seconds: 90 }));
+      const inserted = yield* sql`
+        INSERT INTO agent_assignment_suspensions (
+          id, assignment_id, run_id, reason, requested_by, requested_at, checkpoint_deadline_at
+        ) VALUES (${id}, ${assignmentId}, ${runId}, ${reason}, ${requestedBy},
+          ${requestedAt}, ${checkpointDeadlineAt})
+        ON CONFLICT DO NOTHING
+        RETURNING id
+      `;
+      if (inserted.length === 0) {
+        return yield* new AgentAssignmentRejected({ reason: "suspension_conflict" });
+      }
+      return { ...input, requestedAt, checkpointDeadlineAt, withdrawnAt: null, withdrawnBy: null };
+    },
+    sql.withTransaction,
+    Effect.mapError(assignmentError),
+  );
+
+  const withdrawManualSuspension = Effect.fn("AgentAssignments.withdrawManualSuspension")(
+    function* ({
+      assignmentId,
+      id,
+      actor,
+    }: {
+      assignmentId: AgentAssignmentId;
+      id: AgentAssignmentSuspensionId;
+      actor: string;
+    }) {
+      const suspension = Option.getOrUndefined(yield* findSuspension(id));
+      if (suspension?.assignmentId !== assignmentId || suspension.reason !== "manual") {
+        return yield* new AgentAssignmentRejected({ reason: "suspension_unavailable" });
+      }
+      if (suspension.withdrawnAt !== null) return suspension;
+      const withdrawnAt = DateTime.formatIso(yield* DateTime.now);
+      const changed = yield* sql`
+        UPDATE agent_assignment_suspensions SET withdrawn_at = ${withdrawnAt}, withdrawn_by = ${actor}
+        WHERE id = ${id} AND withdrawn_at IS NULL AND EXISTS (
+          SELECT 1 FROM agent_assignments
+          WHERE id = ${assignmentId} AND run_id = ${suspension.runId} AND settled_at IS NULL
+        )
+        RETURNING id
+      `;
+      if (changed.length === 0) {
+        return yield* new AgentAssignmentRejected({ reason: "suspension_unavailable" });
+      }
+      return { ...suspension, withdrawnAt, withdrawnBy: actor };
+    },
+    sql.withTransaction,
+    Effect.mapError(assignmentError),
+  );
+
   const getActive = Effect.fn("AgentAssignments.getActive")(function* (id: AgentAssignmentId) {
     const assignment = yield* requireAssignment(id);
     if (assignment.settledAt !== null) {
@@ -657,6 +780,13 @@ const make = Effect.gen(function* () {
       NodeSqliteClient.readOnly,
       Effect.mapError(assignmentError),
     ),
+    getPendingSuspension: Effect.fn("AgentAssignments.getPendingSuspension")(
+      findPendingSuspension,
+      NodeSqliteClient.readOnly,
+      Effect.mapError(assignmentError),
+    ),
+    requestSuspension,
+    withdrawManualSuspension,
     getLaunch,
     getWorkspacePreparation,
     reserveWorkspace,

@@ -1,4 +1,8 @@
-import { AgentAssignmentId, AgentTaskId } from "@t3tools/contracts/agentAssignment";
+import {
+  AgentAssignmentId,
+  AgentAssignmentSuspensionId,
+  AgentTaskId,
+} from "@t3tools/contracts/agentAssignment";
 import { AgentTeamId, TeamAgentId, type AgentProfile } from "@t3tools/contracts/agentProfile";
 import { ProjectId, ProviderThreadId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -331,7 +335,7 @@ it.effect(
         return claim;
       }).pipe(Effect.provide(agentLayer));
 
-      yield* Effect.gen(function* () {
+      const { retry, runId, suspensionRequest, suspension } = yield* Effect.gen(function* () {
         const assignments = yield* AgentAssignments.AgentAssignments;
         const sql = yield* SqlClient.SqlClient;
         assert.deepEqual(Option.getOrThrow(yield* assignments.getAssignment(winner.id)), winner);
@@ -399,9 +403,39 @@ it.effect(
           yield* Effect.flip(assignments.settle(retry.id, "failed")),
           reject("thread_busy"),
         );
+        const suspensionRequest = {
+          id: AgentAssignmentSuspensionId.make("quota-pause"),
+          assignmentId: retry.id,
+          runId,
+          requestedBy: "quota-policy",
+          reason: "quota",
+        } as const;
+        const suspension = yield* assignments.requestSuspension(suspensionRequest);
+        return { retry, runId, suspensionRequest, suspension };
+      }).pipe(Effect.provide(agentLayer));
+
+      yield* Effect.gen(function* () {
+        const assignments = yield* AgentAssignments.AgentAssignments;
+        const sql = yield* SqlClient.SqlClient;
+        assert.deepEqual(
+          Option.getOrThrow(yield* assignments.getPendingSuspension(retry.id)),
+          suspension,
+        );
+        assert.deepEqual(yield* assignments.requestSuspension(suspensionRequest), suspension);
+        assert.deepEqual(
+          yield* Effect.flip(
+            assignments.withdrawManualSuspension({
+              assignmentId: retry.id,
+              id: suspension.id,
+              actor: "manager",
+            }),
+          ),
+          reject("suspension_unavailable"),
+        );
         yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = ${runId}`;
         const settled = yield* assignments.settle(retry.id, "completed");
         assert.deepEqual(yield* assignments.settle(retry.id, "completed"), settled);
+        assert.isTrue(Option.isNone(yield* assignments.getPendingSuspension(retry.id)));
         const ready = yield* assignments.claim({
           ...retry,
           id: AgentAssignmentId.make("review"),

@@ -17,6 +17,29 @@ export type AgentTaskId = typeof AgentTaskId.Type;
 export const AgentAssignmentId = TrimmedNonEmptyString.pipe(Schema.brand("AgentAssignmentId"));
 export type AgentAssignmentId = typeof AgentAssignmentId.Type;
 
+export const AgentAssignmentSuspensionId = TrimmedNonEmptyString.pipe(
+  Schema.brand("AgentAssignmentSuspensionId"),
+);
+export type AgentAssignmentSuspensionId = typeof AgentAssignmentSuspensionId.Type;
+
+export const RequestAgentAssignmentSuspension = Schema.Struct({
+  id: AgentAssignmentSuspensionId,
+  assignmentId: AgentAssignmentId,
+  runId: RunId,
+  reason: Schema.Literals(["manual", "quota"]),
+  requestedBy: TrimmedNonEmptyString,
+});
+export type RequestAgentAssignmentSuspension = typeof RequestAgentAssignmentSuspension.Type;
+
+export const AgentAssignmentSuspension = Schema.Struct({
+  ...RequestAgentAssignmentSuspension.fields,
+  requestedAt: IsoDateTime,
+  checkpointDeadlineAt: IsoDateTime,
+  withdrawnAt: Schema.NullOr(IsoDateTime),
+  withdrawnBy: Schema.NullOr(TrimmedNonEmptyString),
+});
+export type AgentAssignmentSuspension = typeof AgentAssignmentSuspension.Type;
+
 export const AGENT_ASSIGNMENT_MESSAGE_PREFIX = "message:agent-assignment:";
 
 export function assignmentIdForMessage(messageId: MessageId): AgentAssignmentId | undefined {

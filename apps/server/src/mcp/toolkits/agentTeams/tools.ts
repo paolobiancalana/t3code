@@ -24,7 +24,7 @@ export const AgentTeamToolkit = Toolkit.make(
   Tool.make("t3_agent_team_read", {
     ...common,
     description:
-      "Read an agent's profile, provider quota band for its current model, or a direct report's assignment and validated result.",
+      "Read an agent's profile, provider quota band for its current model, or a direct report's assignment with its validated result and any pending suspension request.",
     parameters: Schema.Struct({ request: AgentTeamManagerRead }),
     success: AgentTeamManagerReadResult,
   })
@@ -34,7 +34,7 @@ export const AgentTeamToolkit = Toolkit.make(
   Tool.make("t3_agent_team_write", {
     ...common,
     description:
-      "Manage a direct report: create an agent, revise its profile, associate or release a thread, or assign a typed task. On retry pass the same assignment ID and task.",
+      "Manage a direct report's profile, thread, typed tasks, or suspension requests. When retrying an assignment or suspension request, keep its ID and arguments.",
     parameters: Schema.Struct({ request: AgentTeamManagerWrite }),
     dependencies: [...common.dependencies, ThreadManagementService.ThreadManagementService],
     success: AgentTeamManagerWriteResult,

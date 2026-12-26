@@ -1,7 +1,13 @@
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 
-import { AgentAssignment, AgentAssignmentId, CreateAgentTask } from "./agentAssignment.ts";
+import {
+  AgentAssignment,
+  AgentAssignmentId,
+  AgentAssignmentSuspension,
+  AgentAssignmentSuspensionId,
+  CreateAgentTask,
+} from "./agentAssignment.ts";
 import {
   AgentProfile,
   AgentProfileRevision,
@@ -9,7 +15,7 @@ import {
   TeamAgent,
   TeamAgentId,
 } from "./agentProfile.ts";
-import { IsoDateTime, PositiveInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { IsoDateTime, PositiveInt, RunId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 import { ServerProviderUsageWindow } from "./providerUsageLimits.ts";
 
@@ -92,12 +98,26 @@ export const AgentTeamManagerWrite = Schema.Union([
     assignmentId: AgentAssignmentId,
     task: CreateAgentTask.mapFields(Struct.omit(["teamId"])),
   }),
+  Schema.Struct({
+    action: Schema.Literal("request_suspension"),
+    assignmentId: AgentAssignmentId,
+    suspensionId: AgentAssignmentSuspensionId,
+    runId: RunId,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("withdraw_suspension"),
+    assignmentId: AgentAssignmentId,
+    suspensionId: AgentAssignmentSuspensionId,
+  }),
 ]);
 export type AgentTeamManagerWrite = typeof AgentTeamManagerWrite.Type;
 
 export const AgentTeamManagerReadResult = Schema.Union([
   Schema.Struct({ agent: TeamAgent, revision: AgentProfileRevision }),
-  Schema.Struct({ assignment: AgentAssignment }),
+  Schema.Struct({
+    assignment: AgentAssignment,
+    pendingSuspension: Schema.optionalKey(AgentAssignmentSuspension),
+  }),
   Schema.Struct({ capacity: AgentProviderCapacity }),
 ]);
 export type AgentTeamManagerReadResult = typeof AgentTeamManagerReadResult.Type;
@@ -106,6 +126,7 @@ export const AgentTeamManagerWriteResult = Schema.Union([
   Schema.Struct({ agent: TeamAgent }),
   Schema.Struct({ revision: AgentProfileRevision }),
   Schema.Struct({ assignment: AgentAssignment }),
+  Schema.Struct({ suspension: AgentAssignmentSuspension }),
 ]);
 export type AgentTeamManagerWriteResult = typeof AgentTeamManagerWriteResult.Type;
 

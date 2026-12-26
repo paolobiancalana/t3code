@@ -1,6 +1,10 @@
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
-import { AgentAssignmentId, AgentTaskId } from "@t3tools/contracts/agentAssignment";
+import {
+  AgentAssignmentId,
+  AgentAssignmentSuspensionId,
+  AgentTaskId,
+} from "@t3tools/contracts/agentAssignment";
 import { AgentTeamId, TeamAgentId, type AgentProfile } from "@t3tools/contracts/agentProfile";
 import { GitCommandError } from "@t3tools/contracts/git";
 import * as AgentAssignments from "../agentTeams/AgentAssignments.ts";
@@ -5611,6 +5615,7 @@ it.layer(
         const captured = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const managerStarted = yield* Deferred.make<void>();
         const releaseManager = yield* Deferred.make<void>();
+        const releaseWorker = yield* Deferred.make<void>();
         const firstTurn = yield* Ref.make(true);
         const adapter = makeCapturingCodexAdapter(captured, {
           modelSelection,
@@ -5622,7 +5627,7 @@ it.layer(
                 ? Deferred.succeed(managerStarted, undefined).pipe(
                     Effect.andThen(Deferred.await(releaseManager)),
                   )
-                : Effect.void,
+                : Deferred.await(releaseWorker),
             ),
           ),
         });
@@ -5721,6 +5726,67 @@ it.layer(
         const { runId } = queued.assignment;
         assert.isNotNull(runId);
         assert.equal(queued.assignment.profileRevision, 2);
+        const readAssignment = { action: "assignment", assignmentId } as const;
+        const pauseRequest = {
+          action: "request_suspension",
+          assignmentId,
+          suspensionId: AgentAssignmentSuspensionId.make("pause-review"),
+          runId,
+        } as const;
+        yield* Effect.gen(function* () {
+          const unauthorized = yield* call("t3_agent_team_write", pauseRequest, foreignThreadId);
+          assert.isTrue(unauthorized.isError);
+          const stale = yield* Effect.flip(
+            writeRpc({ ...pauseRequest, runId: RunId.make("stale-review-run") }),
+          );
+          assert(stale._tag === "AgentTeamManagerError");
+          assert.equal(stale.code, "invalid");
+
+          const requested = yield* writeRpc(pauseRequest);
+          assert("suspension" in requested);
+          const { suspension } = requested;
+          assert.equal(suspension.reason, "manual");
+          assert.equal(
+            Date.parse(suspension.checkpointDeadlineAt) - Date.parse(suspension.requestedAt),
+            90_000,
+          );
+          yield* TestClock.adjust("1 second");
+          const duplicate = yield* call("t3_agent_team_write", pauseRequest);
+          assert.deepEqual(duplicate.structuredContent, requested);
+          const competing = yield* Effect.flip(
+            writeRpc({
+              ...pauseRequest,
+              suspensionId: AgentAssignmentSuspensionId.make("competing-pause"),
+            }),
+          );
+          assert(competing._tag === "AgentTeamManagerError");
+          assert.include(competing.message, "already has a pending suspension");
+          const pending = yield* readOnlyRpc[WS_METHODS.agentTeamsRead]({
+            managerThreadId,
+            request: readAssignment,
+          });
+          assert("assignment" in pending);
+          assert.deepEqual(pending.pendingSuspension, suspension);
+          assert.isNull(pending.assignment.settledAt);
+          const mcpPending = yield* call("t3_agent_team_read", readAssignment);
+          assert.deepEqual(mcpPending.structuredContent, pending);
+
+          const withdrawn = yield* writeRpc({
+            action: "withdraw_suspension",
+            assignmentId,
+            suspensionId: pauseRequest.suspensionId,
+          });
+          assert("suspension" in withdrawn);
+          assert.isNotNull(withdrawn.suspension.withdrawnAt);
+          assert.deepEqual(yield* writeRpc(pauseRequest), withdrawn);
+          const afterWithdrawal = yield* readOnlyRpc[WS_METHODS.agentTeamsRead]({
+            managerThreadId,
+            request: readAssignment,
+          });
+          assert("assignment" in afterWithdrawal);
+          assert.isUndefined(afterWithdrawal.pendingSuspension);
+          assert.isNull(afterWithdrawal.assignment.settledAt);
+        }).pipe(Effect.ensuring(Deferred.succeed(releaseWorker, undefined)));
         const completed = yield* Effect.raceFirst(
           threadManagement.waitForThread({
             projectId,
@@ -5735,7 +5801,6 @@ it.layer(
         assert("assignment" in retried);
         assert.equal(retried.assignment.runId, runId);
         assert.equal((yield* orchestrator.getThreadProjection(workerThreadId)).runs.length, 1);
-        const readAssignment = { action: "assignment", assignmentId } as const;
         const result = yield* call("t3_agent_team_read", readAssignment);
         assert.isFalse(result.isError);
         assert.deepEqual(result.structuredContent, retried);

@@ -1,3 +1,4 @@
+import type { AgentAssignmentId } from "@t3tools/contracts/agentAssignment";
 import {
   AgentTeamManagerError,
   type AgentTeamBootstrap,
@@ -138,6 +139,17 @@ const make = Effect.gen(function* () {
     return agent;
   });
 
+  const requireAssignmentAccess = Effect.fn("AgentTeamManager.requireAssignmentAccess")(function* (
+    manager: Effect.Success<ReturnType<typeof requireManager>>,
+    assignmentId: AgentAssignmentId,
+  ) {
+    const assignment = Option.getOrUndefined(yield* assignments.getAssignment(assignmentId));
+    if (assignment === undefined) return yield* denied();
+    yield* requireAgent(manager, assignment.agentId);
+    yield* requireProjectThread(assignment.threadId, manager.projectId);
+    return assignment;
+  });
+
   const requireInheritedGrants = Effect.fn("AgentTeamManager.requireInheritedGrants")(function* (
     managerThreadId: ThreadId,
     profile: AgentProfile,
@@ -173,13 +185,11 @@ const make = Effect.gen(function* () {
     function* (managerThreadId: ThreadId, input: AgentTeamManagerRead) {
       const manager = yield* requireManager(managerThreadId, "t3_agent_team_read");
       if (input.action === "assignment") {
-        const assignment = Option.getOrUndefined(
-          yield* assignments.getAssignment(input.assignmentId),
+        const assignment = yield* requireAssignmentAccess(manager, input.assignmentId);
+        const pendingSuspension = Option.getOrUndefined(
+          yield* assignments.getPendingSuspension(input.assignmentId),
         );
-        if (assignment === undefined) return yield* denied();
-        yield* requireAgent(manager, assignment.agentId);
-        yield* requireProjectThread(assignment.threadId, manager.projectId);
-        return { assignment };
+        return { assignment, ...(pendingSuspension ? { pendingSuspension } : {}) };
       }
       const agent = yield* requireAgent(manager, input.agentId, true);
       const revision = yield* registry.getRevision({
@@ -223,6 +233,22 @@ const make = Effect.gen(function* () {
             actor,
           ),
         };
+      }
+      if (input.action === "request_suspension" || input.action === "withdraw_suspension") {
+        yield* requireAssignmentAccess(manager, input.assignmentId);
+        const id = input.suspensionId;
+        const assignmentId = input.assignmentId;
+        const suspension =
+          input.action === "request_suspension"
+            ? yield* assignments.requestSuspension({
+                id,
+                assignmentId,
+                runId: input.runId,
+                reason: "manual",
+                requestedBy: actor,
+              })
+            : yield* assignments.withdrawManualSuspension({ id, assignmentId, actor });
+        return { suspension };
       }
       const agent = yield* requireAgent(manager, input.agentId);
       switch (input.action) {
