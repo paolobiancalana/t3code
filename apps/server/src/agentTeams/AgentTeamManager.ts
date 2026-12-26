@@ -1,0 +1,264 @@
+import {
+  AgentTeamManagerError,
+  type AgentTeamBootstrap,
+  type AgentTeamManagerRead,
+  type AgentTeamManagerReadResult,
+  type AgentTeamManagerWrite,
+  type AgentTeamManagerWriteResult,
+} from "@t3tools/contracts/agentTeamManager";
+import {
+  AgentTeamId,
+  TeamAgentId,
+  type AgentProfile,
+  type TeamAgent,
+} from "@t3tools/contracts/agentProfile";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlSchema from "effect/sql/SqlSchema";
+
+import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
+import * as AgentAssignments from "./AgentAssignments.ts";
+import * as AgentRegistry from "./AgentRegistry.ts";
+
+export class AgentTeamManager extends Context.Service<
+  AgentTeamManager,
+  {
+    readonly bootstrap: (
+      input: AgentTeamBootstrap,
+      actor: string,
+    ) => Effect.Effect<{ agent: TeamAgent }, AgentTeamManagerError>;
+    readonly read: (
+      managerThreadId: ThreadId,
+      input: AgentTeamManagerRead,
+    ) => Effect.Effect<AgentTeamManagerReadResult, AgentTeamManagerError>;
+    readonly write: (
+      managerThreadId: ThreadId,
+      input: AgentTeamManagerWrite,
+    ) => Effect.Effect<AgentTeamManagerWriteResult, AgentTeamManagerError>;
+  }
+>()("t3/agentTeams/AgentTeamManager") {}
+
+const denied = () =>
+  new AgentTeamManagerError({
+    code: "denied",
+    message: "This operation requires a manager of this agent in its project.",
+  });
+
+const unavailable = () =>
+  new AgentTeamManagerError({ code: "unavailable", message: "Could not access the agent team." });
+
+const isManagerError = Schema.is(AgentTeamManagerError);
+const isRegistryRejection = Schema.is(AgentRegistry.AgentRegistryRejected);
+const isAssignmentRejection = Schema.is(AgentAssignments.AgentAssignmentRejected);
+
+const mapError = (error: unknown) => {
+  if (isManagerError(error)) return error;
+  if (isRegistryRejection(error) || isAssignmentRejection(error)) {
+    return new AgentTeamManagerError({ code: "invalid", message: error.message });
+  }
+  return unavailable();
+};
+
+const make = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const registry = yield* AgentRegistry.AgentRegistry;
+  const assignments = yield* AgentAssignments.AgentAssignments;
+  const orchestrator = yield* OrchestratorV2;
+
+  const findLocalThread = SqlSchema.findOneOption({
+    Request: ThreadId,
+    Result: Schema.Struct({
+      projectId: ProjectId,
+      active: Schema.Literals([0, 1]),
+      agentId: Schema.NullOr(TeamAgentId),
+      teamId: Schema.NullOr(AgentTeamId),
+    }),
+    execute: (threadId) => sql`
+      SELECT thread.project_id AS "projectId", agent.id AS "agentId", team.id AS "teamId",
+        (thread.archived_at IS NULL AND thread.deleted_at IS NULL) AS active
+      FROM orchestration_v2_projection_threads AS thread
+      JOIN projection_projects AS project ON project.project_id = thread.project_id
+      LEFT JOIN team_agents AS agent ON agent.thread_id = thread.thread_id AND agent.retired_at IS NULL
+      LEFT JOIN agent_teams AS team ON team.id = agent.team_id AND team.project_id = thread.project_id
+      WHERE thread.thread_id = ${threadId}
+        AND project.archived_at IS NULL AND project.deleted_at IS NULL
+        AND json_extract(thread.payload_json, '$.linkOrigin') IS NULL
+    `,
+  });
+
+  const requireProjectThread = Effect.fn("AgentTeamManager.requireProjectThread")(function* (
+    threadId: ThreadId,
+    projectId: ProjectId,
+  ) {
+    const thread = yield* findLocalThread(threadId);
+    if (Option.isNone(thread) || thread.value.projectId !== projectId) return yield* denied();
+  });
+
+  const requireManager = Effect.fn("AgentTeamManager.requireManager")(function* (
+    managerThreadId: ThreadId,
+    tool: "t3_agent_team_read" | "t3_agent_team_write",
+  ) {
+    const thread = Option.getOrUndefined(yield* findLocalThread(managerThreadId));
+    if (thread?.active !== 1 || thread.agentId === null || thread.teamId === null)
+      return yield* denied();
+    const grants = yield* registry.getThreadToolGrants(managerThreadId);
+    if (!grants?.nativeTools.includes(tool)) return yield* denied();
+    return { agentId: thread.agentId, teamId: thread.teamId, projectId: thread.projectId };
+  });
+
+  const requireAgent = Effect.fn("AgentTeamManager.requireAgent")(function* (
+    manager: Effect.Success<ReturnType<typeof requireManager>>,
+    agentId: TeamAgentId,
+    selfReadable = false,
+  ) {
+    const agent = Option.getOrUndefined(yield* registry.getAgent(agentId));
+    if (
+      agent === undefined ||
+      agent.retiredAt !== null ||
+      agent.teamId !== manager.teamId ||
+      (agent.managerId !== manager.agentId && !(selfReadable && agent.id === manager.agentId))
+    ) {
+      return yield* denied();
+    }
+    return agent;
+  });
+
+  const requireInheritedGrants = Effect.fn("AgentTeamManager.requireInheritedGrants")(function* (
+    managerThreadId: ThreadId,
+    profile: AgentProfile,
+  ) {
+    const grants = yield* registry.getThreadToolGrants(managerThreadId);
+    if (
+      grants === undefined ||
+      profile.nativeTools.some((name) => !grants.nativeTools.includes(name)) ||
+      profile.teamMcpServers.some((name) => !grants.teamMcpServers.includes(name))
+    ) {
+      return yield* new AgentTeamManagerError({
+        code: "denied",
+        message: "A manager can grant only the native tools and MCP servers in its own profile.",
+      });
+    }
+  });
+
+  const bootstrap = Effect.fn("AgentTeamManager.bootstrap")(
+    function* ({ team, root, threadId }: AgentTeamBootstrap, actor: string) {
+      yield* requireProjectThread(threadId, team.projectId);
+      yield* registry.createTeam(team);
+      const agent = yield* registry.createAgent(
+        { ...root, teamId: team.id, managerId: null },
+        actor,
+      );
+      return { agent: yield* registry.adoptThread(agent.id, threadId) };
+    },
+    sql.withTransaction,
+    Effect.mapError(mapError),
+  );
+
+  const read = Effect.fn("AgentTeamManager.read")(
+    function* (managerThreadId: ThreadId, input: AgentTeamManagerRead) {
+      const manager = yield* requireManager(managerThreadId, "t3_agent_team_read");
+      if (input.action === "assignment") {
+        const assignment = Option.getOrUndefined(
+          yield* assignments.getAssignment(input.assignmentId),
+        );
+        if (assignment === undefined) return yield* denied();
+        yield* requireAgent(manager, assignment.agentId);
+        yield* requireProjectThread(assignment.threadId, manager.projectId);
+        return { assignment };
+      }
+      const agent = yield* requireAgent(manager, input.agentId, true);
+      const revision = yield* registry.getRevision({
+        agentId: agent.id,
+        revision: input.revision ?? agent.currentRevision,
+      });
+      if (Option.isNone(revision)) return yield* denied();
+      return { agent, revision: revision.value };
+    },
+    NodeSqliteClient.readOnly,
+    Effect.mapError(mapError),
+  );
+
+  const prepareWrite = Effect.fn("AgentTeamManager.prepareWrite")(
+    function* (managerThreadId: ThreadId, input: AgentTeamManagerWrite) {
+      const manager = yield* requireManager(managerThreadId, "t3_agent_team_write");
+      const actor = `agent:${manager.agentId}`;
+      if (input.action === "create_agent") {
+        yield* requireInheritedGrants(managerThreadId, input.agent.profile);
+        return {
+          agent: yield* registry.createAgent(
+            { ...input.agent, teamId: manager.teamId, managerId: manager.agentId },
+            actor,
+          ),
+        };
+      }
+      const agent = yield* requireAgent(manager, input.agentId);
+      switch (input.action) {
+        case "revise_profile":
+          yield* requireInheritedGrants(managerThreadId, input.profile);
+          return { revision: yield* registry.reviseProfile(input, actor) };
+        case "adopt_thread":
+          yield* requireProjectThread(input.threadId, manager.projectId);
+          return { agent: yield* registry.adoptThread(agent.id, input.threadId) };
+        case "release_thread":
+          return { agent: yield* registry.releaseThread(agent.id, input.threadId) };
+        case "assign": {
+          yield* assignments.createTask({ ...input.task, teamId: manager.teamId });
+          const assignment = yield* assignments.claim({
+            id: input.assignmentId,
+            taskId: input.task.id,
+            agentId: agent.id,
+            assignedBy: actor,
+          });
+          yield* requireProjectThread(assignment.threadId, manager.projectId);
+          if (assignment.runId === null) {
+            const revision = yield* registry.getRevision({
+              agentId: agent.id,
+              revision: assignment.profileRevision,
+            });
+            if (Option.isNone(revision)) return yield* denied();
+            yield* requireInheritedGrants(managerThreadId, revision.value.profile);
+          }
+          return { assignment };
+        }
+      }
+    },
+    sql.withTransaction,
+    Effect.mapError(mapError),
+  );
+
+  const write = Effect.fn("AgentTeamManager.write")(function* (
+    managerThreadId: ThreadId,
+    input: AgentTeamManagerWrite,
+  ) {
+    const result = yield* prepareWrite(managerThreadId, input);
+    if (!("assignment" in result) || result.assignment.runId !== null) return result;
+    // The durable claim survives a failed launch; Git and dispatch run outside the SQL transaction.
+    yield* orchestrator.launchAgentAssignment(result.assignment.id).pipe(
+      Effect.tapError((cause) =>
+        Effect.logWarning("Could not launch an agent team assignment", cause),
+      ),
+      Effect.mapError(
+        () =>
+          new AgentTeamManagerError({
+            code: "unavailable",
+            message: "The assignment is reserved. Retry the same assignment ID to launch it.",
+          }),
+      ),
+    );
+    const launched = yield* assignments
+      .getAssignment(result.assignment.id)
+      .pipe(Effect.mapError(mapError));
+    if (Option.isNone(launched)) return yield* unavailable();
+    return { assignment: launched.value };
+  });
+
+  return AgentTeamManager.of({ bootstrap, read, write });
+});
+
+export const layer = Layer.effect(AgentTeamManager, make);

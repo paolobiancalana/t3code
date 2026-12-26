@@ -205,6 +205,8 @@ import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
 import * as PrivateNetworkListener from "./environment/PrivateNetworkListener.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as AgentRegistry from "./agentTeams/AgentRegistry.ts";
+import * as AgentAssignments from "./agentTeams/AgentAssignments.ts";
+import * as AgentTeamManager from "./agentTeams/AgentTeamManager.ts";
 import * as AuthHttp from "./auth/http.ts";
 import * as ReplayMarkers from "./auth/replayMarkers.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
@@ -732,9 +734,12 @@ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
   ),
 );
 
-const layerOrchestrationApplication = Layer.merge(
+const layerOrchestrationApplication = Layer.mergeAll(
   CheckpointDiffQuery.layer,
   NativeChildWorkQuery.layer,
+  AgentTeamManager.layer.pipe(
+    Layer.provide(Layer.merge(AgentRegistry.layer, AgentAssignments.layer)),
+  ),
 ).pipe(Layer.provideMerge(layerCheckpointStore), Layer.provideMerge(layerOrchestrationV2Runtime));
 
 const layerThreadSettlementWorker = Layer.effectDiscard(

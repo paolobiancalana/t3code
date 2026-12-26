@@ -6,6 +6,22 @@ import { GitCommandError } from "@t3tools/contracts/git";
 import * as AgentAssignments from "../agentTeams/AgentAssignments.ts";
 import * as AgentAssignmentWorkspaceRelease from "../agentTeams/AgentAssignmentWorkspaceRelease.ts";
 import * as AgentRegistry from "../agentTeams/AgentRegistry.ts";
+import * as AgentTeamManager from "../agentTeams/AgentTeamManager.ts";
+import { AgentTeamManagerWriteResult } from "@t3tools/contracts/agentTeamManager";
+import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as McpServer from "effect/ai/McpServer";
+import * as RpcTest from "effect/rpc/RpcTest";
+import {
+  AuthAccessWriteScope,
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+} from "@t3tools/contracts/auth";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
+import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
+import * as RpcInstrumentation from "../observability/RpcInstrumentation.ts";
+import { AgentTeamWsRpcGroup, layerAgentTeamWsRpc } from "../ws.ts";
 import * as PendingSettleScripts from "./PendingSettleScripts.ts";
 import {
   makeCapturingCodexAdapter,
@@ -42,6 +58,7 @@ import { assert, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import type { ApplicationStoredEvent } from "@t3tools/contracts/applicationEvent";
 import {
+  AuthSessionId,
   CheckpointId,
   CheckpointRef,
   CommandId,
@@ -5389,6 +5406,8 @@ it.layer(layerSharedApplicationDataPlaneTest)("workflow agent steps", (it) => {
   );
 });
 
+const decodeManagerWriteResult = Schema.decodeUnknownEffect(AgentTeamManagerWriteResult);
+
 const layerAgentRuntimeTest = Layer.merge(
   layerTerminalManagerTest,
   PendingSettleScripts.layer,
@@ -5397,6 +5416,289 @@ const layerAgentRuntimeTest = Layer.merge(
   Layer.provideMerge(layerPlatformTest),
   Layer.provideMerge(layerServerConfig),
 );
+
+it.layer(
+  McpHttpServer.layerAgentTeamToolkit.pipe(
+    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    Layer.provideMerge(AgentTeamManager.layer),
+    Layer.provideMerge(
+      Layer.mergeAll(
+        AgentRegistry.layer,
+        AgentAssignments.layer,
+        RuntimeLayer.layerAgentAssignmentWorkspaceRelease,
+      ),
+    ),
+    Layer.provideMerge(layerAgentRuntimeTest),
+  ),
+)("agent team management", (it) => {
+  it.effect(
+    "uses scoped team RPCs to configure a manager and persists its MCP assignment result",
+    () =>
+      Effect.gen(function* () {
+        const sessionId = AuthSessionId.make("agent-team-test");
+        const makeRpcClient = (scopes: Parameters<typeof RpcAuthorization.layer>[0]) =>
+          RpcTest.makeClient(AgentTeamWsRpcGroup).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                layerAgentTeamWsRpc(sessionId),
+                RpcAuthorization.layer(scopes),
+                RpcInstrumentation.makeRpcInstrumentationLayer({
+                  userAgent: undefined,
+                  surface: undefined,
+                }),
+              ),
+            ),
+          );
+        const rpc = yield* makeRpcClient([
+          AuthAccessWriteScope,
+          AuthOrchestrationReadScope,
+          AuthOrchestrationOperateScope,
+        ]);
+        const readOnlyRpc = yield* makeRpcClient([AuthOrchestrationReadScope]);
+        const mcp = yield* McpServer.McpServer;
+        const projects = yield* ProjectService.ProjectService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const fs = yield* FileSystem.FileSystem;
+        const projectId = ProjectId.make("team-manager");
+        const foreignProjectId = ProjectId.make("team-manager-foreign");
+        const managerThreadId = ThreadId.make("team-manager");
+        const workerThreadId = ThreadId.make("team-worker");
+        const foreignThreadId = ThreadId.make("team-foreign");
+        const agentId = TeamAgentId.make("worker");
+        const nativeTools = ["t3_agent_team_read", "t3_agent_team_write"];
+        const profile: AgentProfile = {
+          instructions: "Review the candidate.",
+          instructionRequirement: "application",
+          modelSelection,
+          humanChannel: "manager",
+          outputMode: "structured",
+          nativeTools: [],
+          teamMcpServers: [],
+        };
+        for (const id of [projectId, foreignProjectId]) {
+          yield* projects.create({
+            commandId: CommandId.make(`${id}:project`),
+            projectId: id,
+            title: id,
+            workspaceRoot: yield* fs.makeTempDirectoryScoped(),
+          });
+        }
+        for (const [threadId, id] of [
+          [managerThreadId, projectId],
+          [workerThreadId, projectId],
+          [foreignThreadId, foreignProjectId],
+        ] as const) {
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:create`),
+            threadId,
+            projectId: id,
+            title: threadId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+        }
+        for (const [threadId, id] of [
+          [managerThreadId, projectId],
+          [foreignThreadId, foreignProjectId],
+        ] as const) {
+          yield* rpc[WS_METHODS.agentTeamsBootstrap]({
+            threadId,
+            team: { id: AgentTeamId.make(id), projectId: id, name: id },
+            root: { id: TeamAgentId.make(id), name: id, profile: { ...profile, nativeTools } },
+          });
+        }
+
+        const writeRpc = (
+          request: Parameters<(typeof rpc)[typeof WS_METHODS.agentTeamsWrite]>[0]["request"],
+        ) => rpc[WS_METHODS.agentTeamsWrite]({ managerThreadId, request });
+        yield* writeRpc({
+          action: "create_agent",
+          agent: { id: agentId, name: "Worker", profile },
+        });
+        const adopt = { action: "adopt_thread", threadId: workerThreadId, agentId } as const;
+        const readOnlyWrite = yield* Effect.flip(
+          readOnlyRpc[WS_METHODS.agentTeamsWrite]({ managerThreadId, request: adopt }),
+        );
+        assert.equal(readOnlyWrite._tag, "EnvironmentAuthorizationError");
+        const crossProjectAdoption = yield* Effect.flip(
+          writeRpc({ ...adopt, threadId: foreignThreadId }),
+        );
+        assert.equal(crossProjectAdoption._tag, "AgentTeamManagerError");
+        assert(crossProjectAdoption._tag === "AgentTeamManagerError");
+        assert.equal(crossProjectAdoption.code, "denied");
+        yield* writeRpc(adopt);
+        const rejectedGrant = yield* Effect.flip(
+          writeRpc({
+            action: "revise_profile",
+            agentId,
+            expectedRevision: 1,
+            profile: { ...profile, nativeTools: ["t3_ungranted"] },
+          }),
+        );
+        assert(rejectedGrant._tag === "AgentTeamManagerError");
+        assert.equal(rejectedGrant.code, "denied");
+        yield* writeRpc({
+          action: "revise_profile",
+          agentId,
+          expectedRevision: 1,
+          profile: { ...profile, instructions: "Verify the candidate." },
+        });
+        const previous = yield* readOnlyRpc[WS_METHODS.agentTeamsRead]({
+          managerThreadId,
+          request: { action: "profile", agentId, revision: 1 },
+        });
+        assert("revision" in previous);
+        assert.equal(previous.revision.profile.instructions, profile.instructions);
+
+        const captured = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const managerStarted = yield* Deferred.make<void>();
+        const releaseManager = yield* Deferred.make<void>();
+        const firstTurn = yield* Ref.make(true);
+        const adapter = makeCapturingCodexAdapter(captured, {
+          modelSelection,
+          response: "Reviewed",
+          structuredOutputText: Effect.succeed('{"ready":true}'),
+          holdTurn: Ref.getAndSet(firstTurn, false).pipe(
+            Effect.flatMap((first) =>
+              first
+                ? Deferred.succeed(managerStarted, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseManager)),
+                  )
+                : Effect.void,
+            ),
+          ),
+        });
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi.spyOn(orchestrationAdapter, "openSession").mockImplementation(adapter.openSession),
+          ),
+          (spy) =>
+            Effect.sync(() => {
+              spy.mockRestore();
+            }),
+        );
+        const driveEffects = yield* Effect.forever(
+          Effect.raceAll(EffectOutbox.EFFECT_LANES.map(worker.awaitWork)).pipe(
+            Effect.andThen(worker.drain()),
+          ),
+        ).pipe(Effect.forkScoped);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("manager-turn"),
+          threadId: managerThreadId,
+          messageId: MessageId.make("manager-turn"),
+          text: "Assign the review.",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+        });
+        yield* Effect.raceFirst(Deferred.await(managerStarted), Fiber.join(driveEffects));
+
+        const call = (name: string, request: Record<string, unknown>, threadId = managerThreadId) =>
+          mcp.callTool({ name, arguments: { request } }).pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, {
+              environmentId: EnvironmentId.make("test"),
+              requestNamespace: "agent-team-test",
+              thread: {
+                threadId,
+                providerSessionId: "test",
+                providerInstanceId: modelSelection.instanceId,
+              },
+              client: undefined,
+              capabilities: new Set(["orchestration"] as const),
+              issuedAt: 1,
+              agentNativeTools: new Set(nativeTools),
+            }),
+            Effect.provideService(
+              McpSchema.McpServerClient,
+              McpSchema.McpServerClient.of({
+                clientId: 1,
+                clientCapabilities: {},
+                clientInfo: { name: "agent-team-test", version: "1.0.0" },
+                protocolVersion: "2025-06-18",
+                initializePayload: {
+                  protocolVersion: "2025-06-18",
+                  capabilities: {},
+                  clientInfo: { name: "agent-team-test", version: "1.0.0" },
+                },
+                getClient: Effect.die("unused"),
+              }),
+            ),
+          );
+
+        const assignmentId = AgentAssignmentId.make("manager-review");
+        const request = {
+          action: "assign",
+          assignmentId,
+          agentId,
+          task: {
+            id: AgentTaskId.make("candidate-review"),
+            title: "Verify candidate",
+            writeRepository: null,
+            predecessors: [],
+            delivery: {
+              version: 1,
+              inputSchema: { type: "integer" },
+              input: 42,
+              resultSchema: {
+                type: "object",
+                properties: { ready: { type: "boolean" } },
+                required: ["ready"],
+                additionalProperties: false,
+              },
+            },
+          },
+        } as const;
+        const assigned = yield* call("t3_agent_team_write", request).pipe(
+          Effect.ensuring(Deferred.succeed(releaseManager, undefined)),
+        );
+        assert.isFalse(assigned.isError);
+        const queued = yield* decodeManagerWriteResult(assigned.structuredContent);
+        assert("assignment" in queued);
+        const { runId } = queued.assignment;
+        assert.isNotNull(runId);
+        assert.equal(queued.assignment.profileRevision, 2);
+        const completed = yield* Effect.raceFirst(
+          threadManagement.waitForThread({
+            projectId,
+            threadId: workerThreadId,
+            runId,
+            timeoutMs: 2_000,
+          }),
+          Fiber.join(driveEffects),
+        );
+        assert.equal(completed.run?.status, "completed");
+        const retried = yield* writeRpc(request);
+        assert("assignment" in retried);
+        assert.equal(retried.assignment.runId, runId);
+        assert.equal((yield* orchestrator.getThreadProjection(workerThreadId)).runs.length, 1);
+        const readAssignment = { action: "assignment", assignmentId } as const;
+        const result = yield* call("t3_agent_team_read", readAssignment);
+        assert.isFalse(result.isError);
+        assert.deepEqual(result.structuredContent, retried);
+        assert.equal(retried.assignment.outcome, "completed");
+        assert.deepEqual(retried.assignment.result?.value, { ready: true });
+        for (const threadId of [workerThreadId, foreignThreadId]) {
+          const refused = yield* call("t3_agent_team_read", readAssignment, threadId);
+          assert.isTrue(refused.isError);
+          assert.include(
+            refused.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n"),
+            "requires a manager of this agent in its project",
+          );
+        }
+      }),
+  );
+});
 
 it.layer(
   Layer.mergeAll(

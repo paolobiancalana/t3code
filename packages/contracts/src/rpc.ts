@@ -541,6 +541,15 @@ import {
   SourceControlSignInResult,
 } from "./sourceControl.ts";
 import { VcsError } from "./vcs.ts";
+import {
+  AgentTeamBootstrap,
+  AgentTeamManagerError,
+  AgentTeamManagerReadResult,
+  AgentTeamManagerReadRpcInput,
+  AgentTeamManagerWriteResult,
+  AgentTeamManagerWriteRpcInput,
+} from "./agentTeamManager.ts";
+import { TeamAgent } from "./agentProfile.ts";
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
 
 export const WS_METHODS = {
@@ -555,6 +564,9 @@ export const WS_METHODS = {
   projectsCreateNew: "projects.createNew",
   projectsCreateFromThread: "projects.createFromThread",
   threadsMoveWorkspace: "threads.moveWorkspace",
+  agentTeamsBootstrap: "agentTeams.bootstrap",
+  agentTeamsRead: "agentTeams.read",
+  agentTeamsWrite: "agentTeams.write",
 
   shellOpenInEditor: "shell.openInEditor",
 
@@ -1917,6 +1929,26 @@ const WsThreadsMoveWorkspaceRpc = Rpc.make(WS_METHODS.threadsMoveWorkspace, {
   error: Schema.Union([OrchestrationDispatchCommandError, EnvironmentAuthorizationError]),
 });
 
+const agentTeamRpcError = Schema.Union([AgentTeamManagerError, EnvironmentAuthorizationError]);
+
+const WsAgentTeamsBootstrapRpc = Rpc.make(WS_METHODS.agentTeamsBootstrap, {
+  payload: AgentTeamBootstrap,
+  success: Schema.Struct({ agent: TeamAgent }),
+  error: agentTeamRpcError,
+});
+
+const WsAgentTeamsReadRpc = Rpc.make(WS_METHODS.agentTeamsRead, {
+  payload: AgentTeamManagerReadRpcInput,
+  success: AgentTeamManagerReadResult,
+  error: agentTeamRpcError,
+});
+
+const WsAgentTeamsWriteRpc = Rpc.make(WS_METHODS.agentTeamsWrite, {
+  payload: AgentTeamManagerWriteRpcInput,
+  success: AgentTeamManagerWriteResult,
+  error: agentTeamRpcError,
+});
+
 const WsShellOpenInEditorRpc = Rpc.make(WS_METHODS.shellOpenInEditor, {
   payload: LaunchEditorInput,
   error: Schema.Union([ExternalLauncherError, EnvironmentAuthorizationError]),
@@ -2982,6 +3014,9 @@ export const WsRpcGroup = RpcGroup.make(
   WsProjectsCreateNewRpc,
   WsProjectsCreateFromThreadRpc,
   WsThreadsMoveWorkspaceRpc,
+  WsAgentTeamsBootstrapRpc,
+  WsAgentTeamsReadRpc,
+  WsAgentTeamsWriteRpc,
   WsProjectsWriteFileRpc,
   WsProjectsMutateRpc,
   WsShellOpenInEditorRpc,

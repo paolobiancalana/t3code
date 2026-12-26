@@ -63,6 +63,10 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.pullRequestsGenerateReviewGuide]: AuthOrchestrationOperateScope,
   [WS_METHODS.projectsCreateFromThread]: AuthOrchestrationOperateScope,
   [WS_METHODS.threadsMoveWorkspace]: AuthOrchestrationOperateScope,
+  // Bootstrapping sets the root agent’s initial permission grants.
+  [WS_METHODS.agentTeamsBootstrap]: AuthAccessWriteScope,
+  [WS_METHODS.agentTeamsRead]: AuthOrchestrationReadScope,
+  [WS_METHODS.agentTeamsWrite]: AuthOrchestrationOperateScope,
   [WS_METHODS.sourceControlCloneRepository]: AuthSourceControlWriteScope,
   [WS_METHODS.sourceControlPublishRepository]: AuthSourceControlWriteScope,
   [WS_METHODS.sourceControlStar]: AuthSourceControlWriteScope,
