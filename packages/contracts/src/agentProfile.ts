@@ -45,6 +45,7 @@ export const AgentProfile = Schema.Struct({
   projectContext: Schema.optionalKey(ContextRevision),
   teamContext: Schema.optionalKey(ContextRevision),
   modelSelection: ModelSelection,
+  alternativeModelSelections: Schema.optionalKey(Schema.Array(ModelSelection)),
   humanChannel: Schema.Literals(["direct", "manager", "none"]),
   outputMode: Schema.Literals(["text", "structured"]),
   nativeTools: Schema.Array(TrimmedNonEmptyString),

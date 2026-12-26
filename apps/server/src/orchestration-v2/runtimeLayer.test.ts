@@ -316,6 +316,7 @@ const claudeProviderInstance = {
     ...orchestrationAdapter,
     instanceId: claudeInstanceId,
     driver: claudeDriver,
+    agentProfileInstructionChannel: "system",
   },
 } satisfies ProviderInstance;
 
@@ -331,10 +332,15 @@ const antigravityProviderInstance = {
     ...orchestrationAdapter,
     instanceId: antigravityInstanceId,
     driver: antigravityDriver,
+    agentProfileInstructionChannel: "negotiated-session-system",
     getCapabilities: () =>
       Effect.succeed({
         ...CodexProviderCapabilities,
-        turns: { ...CodexProviderCapabilities.turns, supportsNativeGoals: true },
+        turns: {
+          ...CodexProviderCapabilities.turns,
+          supportsNativeGoals: true,
+          supportsStrictOutputSchema: false,
+        },
       }),
   },
 } satisfies ProviderInstance;
@@ -5414,8 +5420,27 @@ it.layer(layerSharedApplicationDataPlaneTest)("workflow agent steps", (it) => {
 
 const decodeManagerWriteResult = Schema.decodeUnknownEffect(AgentTeamManagerWriteResult);
 
-const AgentTeamTestQuota =
-  Context.Service<SubscriptionRef.SubscriptionRef<number>>("AgentTeamTestQuota");
+const AgentTeamTestQuota = Context.Service<
+  SubscriptionRef.SubscriptionRef<{
+    readonly primary: number;
+    readonly alternate?: number;
+    readonly claude?: number;
+    readonly antigravity?: number;
+  }>
+>("AgentTeamTestQuota");
+
+const balancedCodex = {
+  ...modelSelection,
+  instanceId: alternateInstanceId,
+} satisfies ModelSelection;
+const balancedClaude = {
+  instanceId: claudeInstanceId,
+  model: "claude-sonnet-4-6",
+} satisfies ModelSelection;
+const balancedAntigravity = {
+  instanceId: antigravityInstanceId,
+  model: "gemini-3.5-flash",
+} satisfies ModelSelection;
 
 const layerAgentCapacityProvider = Layer.effect(
   ProviderRegistry.ProviderRegistry,
@@ -5424,26 +5449,54 @@ const layerAgentCapacityProvider = Layer.effect(
     const quota = yield* AgentTeamTestQuota;
     const getProviders = Effect.gen(function* () {
       const checkedAt = DateTime.formatIso(yield* DateTime.now);
-      const usedPercent = yield* SubscriptionRef.get(quota);
-      return [
-        {
-          instanceId: modelSelection.instanceId,
-          driver,
-          enabled: true,
-          installed: true,
-          status: "ready",
-          auth: { status: "authenticated", type: "oauth" },
-          version: null,
-          checkedAt,
-          models: [],
-          slashCommands: [],
-          skills: [],
-          usageLimits: {
-            checkedAt,
-            windows: [{ id: "secondary", kind: "weekly", label: "Weekly", usedPercent }],
-          },
-        },
-      ] as const;
+      const { primary, alternate, claude, antigravity } = yield* SubscriptionRef.get(quota);
+      return (
+        [
+          [modelSelection, driver, "secondary", primary],
+          [balancedCodex, driver, "secondary", alternate],
+          [balancedClaude, claudeDriver, "five_hour", claude],
+          [balancedAntigravity, antigravityDriver, "gemini-1", antigravity],
+        ] as const
+      ).flatMap(([selection, providerDriver, windowId, usedPercent]) =>
+        usedPercent === undefined
+          ? []
+          : [
+              {
+                instanceId: selection.instanceId,
+                driver: providerDriver,
+                enabled: true,
+                installed: true,
+                status: "ready",
+                auth: { status: "authenticated", type: "oauth" },
+                version: null,
+                checkedAt,
+                models: [
+                  {
+                    slug: selection.model,
+                    name: selection.model,
+                    isCustom: false,
+                    capabilities: {
+                      optionDescriptors: [
+                        {
+                          id: providerDriver === "codex" ? "reasoningEffort" : "effort",
+                          label: "Effort",
+                          type: "select",
+                          role: "reasoning",
+                          options: [{ id: "high", label: "High" }],
+                        },
+                      ],
+                    },
+                  },
+                ],
+                slashCommands: [],
+                skills: [],
+                usageLimits: {
+                  checkedAt,
+                  windows: [{ id: windowId, kind: "weekly", label: "Weekly", usedPercent }],
+                },
+              } as const,
+            ],
+      );
     });
     return {
       ...registry,
@@ -5468,7 +5521,7 @@ it.layer(
   McpHttpServer.layerAgentTeamToolkit.pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provideMerge(AgentTeamManager.layer.pipe(Layer.provide(layerAgentCapacityProvider))),
-    Layer.provideMerge(Layer.effect(AgentTeamTestQuota, SubscriptionRef.make(87))),
+    Layer.provideMerge(Layer.effect(AgentTeamTestQuota, SubscriptionRef.make({ primary: 87 }))),
     Layer.provideMerge(
       Layer.mergeAll(
         AgentRegistry.layer,
@@ -5755,10 +5808,10 @@ it.layer(
         const cancelled = yield* writeRpc(cancel);
         assert("admission" in cancelled);
         assert.isNotNull(cancelled.admission.cancelledAt);
-        yield* SubscriptionRef.set(quota, 84);
+        yield* SubscriptionRef.set(quota, { primary: 84 });
         assert.deepEqual(yield* writeRpc(ordinary), cancelled);
 
-        yield* SubscriptionRef.set(quota, 90);
+        yield* SubscriptionRef.set(quota, { primary: 90 });
         const paused = yield* writeRpc(request);
         assert("admission" in paused);
         assert.equal(paused.admission.waitCapacity?.band, "paused");
@@ -5767,7 +5820,7 @@ it.layer(
         assert.isTrue(Option.isNone(yield* assignments.getAssignment(assignmentId)));
         assert.lengthOf((yield* orchestrator.getThreadProjection(workerThreadId)).runs, 0);
 
-        yield* SubscriptionRef.set(quota, 85);
+        yield* SubscriptionRef.set(quota, { primary: 85 });
         const assigned = yield* call("t3_agent_team_write", request).pipe(
           Effect.ensuring(Deferred.succeed(releaseManager, undefined)),
         );
@@ -5933,7 +5986,7 @@ it.layer(
           "task_waiting",
         );
         assert.isTrue(Option.isNone(yield* assignments.getAssignment(firstOrdinary.assignmentId)));
-        yield* SubscriptionRef.set(quota, 84);
+        yield* SubscriptionRef.set(quota, { primary: 84 });
         const completedInOrder = yield* queuedCompletions.pipe(
           Stream.scan(
             (): readonly MessageId[] => [],
@@ -5954,6 +6007,234 @@ it.layer(
         );
         assert.isTrue(Option.isNone(yield* assignments.getAssignment(blockedReview.assignmentId)));
       }),
+  );
+
+  it.effect("routes a queued assignment to the compatible provider with the most quota", () =>
+    Effect.gen(function* () {
+      const teams = yield* AgentTeamManager.AgentTeamManager;
+      const quota = yield* AgentTeamTestQuota;
+      const projects = yield* ProjectService.ProjectService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const fs = yield* FileSystem.FileSystem;
+      const projectId = ProjectId.make("provider-balance");
+      yield* settings.updateSettings({
+        providerInstances: {
+          [alternateInstanceId]: { driver, enabled: true },
+          [claudeInstanceId]: { driver: claudeDriver, enabled: true },
+          [antigravityInstanceId]: { driver: antigravityDriver, enabled: true },
+        },
+      });
+      const manager = ThreadId.make("balance-manager");
+      const threadId = ThreadId.make("balance-worker");
+      const agentId = TeamAgentId.make("balance-worker");
+      yield* projects.create({
+        commandId: CommandId.make("balance-project"),
+        projectId,
+        title: "Provider balance",
+        workspaceRoot: yield* fs.makeTempDirectoryScoped(),
+      });
+      for (const id of [manager, threadId]) {
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${id}:create`),
+          threadId: id,
+          projectId,
+          title: id,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+      }
+
+      const profile = {
+        instructions: "Review the candidate.",
+        instructionRequirement: "application",
+        modelSelection,
+        humanChannel: "manager",
+        outputMode: "structured",
+        nativeTools: [],
+        teamMcpServers: [],
+      } satisfies AgentProfile;
+      const codexWithEffort = {
+        ...balancedCodex,
+        options: [{ id: "reasoningEffort", value: "high" }],
+      };
+      const claudeWithEffort = {
+        ...balancedClaude,
+        options: [{ id: "effort", value: "high" }],
+      };
+      yield* teams.bootstrap(
+        {
+          threadId: manager,
+          team: { id: AgentTeamId.make(projectId), projectId, name: "Balanced" },
+          root: {
+            id: TeamAgentId.make(manager),
+            name: "Manager",
+            profile: { ...profile, nativeTools: ["t3_agent_team_read", "t3_agent_team_write"] },
+          },
+        },
+        "test",
+      );
+      yield* teams.write(manager, {
+        action: "create_agent",
+        agent: {
+          id: agentId,
+          name: "Worker",
+          profile: {
+            ...profile,
+            alternativeModelSelections: [
+              { ...balancedClaude, options: [{ id: "effort", value: "unsupported" }] },
+              balancedAntigravity,
+              codexWithEffort,
+            ],
+          },
+        },
+      });
+      yield* teams.write(manager, { action: "adopt_thread", threadId, agentId });
+
+      const captured = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      for (const [instance, selection] of [
+        [alternateProviderInstance, balancedCodex],
+        [claudeProviderInstance, balancedClaude],
+        [antigravityProviderInstance, balancedAntigravity],
+      ] as const) {
+        const adapter = makeCapturingCodexAdapter(captured, {
+          modelSelection: selection,
+          providerIdentity: { instanceId: instance.instanceId, driver: instance.driverKind },
+          response: "Reviewed",
+          structuredOutputText: Effect.succeed('{"ready":true}'),
+        });
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi
+              .spyOn(instance.orchestrationAdapter, "openSession")
+              .mockImplementation(adapter.openSession),
+          ),
+          (spy) =>
+            Effect.sync(() => {
+              spy.mockRestore();
+            }),
+        );
+      }
+      const driveEffects = yield* Effect.forever(
+        Effect.raceAll(EffectOutbox.EFFECT_LANES.map(worker.awaitWork)).pipe(
+          Effect.andThen(worker.drain()),
+        ),
+      ).pipe(Effect.forkScoped);
+      const waitForRun = (runId: RunId) =>
+        Effect.raceFirst(
+          threadManagement.waitForThread({ projectId, threadId, runId, timeoutMs: 2_000 }),
+          Fiber.join(driveEffects),
+        );
+      yield* SubscriptionRef.set(quota, {
+        primary: 65,
+        alternate: 35,
+        claude: 20,
+        antigravity: 10,
+      });
+      const structuredRequest = {
+        action: "assign",
+        agentId,
+        assignmentId: AgentAssignmentId.make("structured-balanced"),
+        task: {
+          id: AgentTaskId.make("structured-balanced"),
+          title: "Verify candidate",
+          writeRepository: null,
+          predecessors: [],
+          delivery: {
+            version: 1,
+            inputSchema: { type: "integer" },
+            input: 42,
+            resultSchema: {
+              type: "object",
+              additionalProperties: false,
+              required: ["ready"],
+              properties: { ready: { type: "boolean" } },
+            },
+          },
+        },
+      } as const;
+      const structured = yield* teams.write(manager, structuredRequest);
+      assert("assignment" in structured && structured.assignment.runId !== null);
+      assert.deepEqual(structured.assignment.modelSelection, codexWithEffort);
+      const structuredRun = yield* waitForRun(structured.assignment.runId);
+      assert.equal(structuredRun.run?.status, "completed");
+      const structuredProjection = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+        (run) => run.id === structured.assignment.runId,
+      );
+      assert.deepEqual(structuredProjection?.modelSelection, codexWithEffort);
+
+      yield* SubscriptionRef.set(quota, { primary: 92, alternate: 3, claude: 40, antigravity: 1 });
+      yield* settings.updateProjectSettingsOverrides(projectId, (current) => ({
+        ...current,
+        providerInstances: { [alternateInstanceId]: { enabled: false } },
+      }));
+      yield* teams.write(manager, {
+        action: "revise_profile",
+        agentId,
+        expectedRevision: 1,
+        profile: { ...profile, alternativeModelSelections: [codexWithEffort, claudeWithEffort] },
+      });
+      const textRequest = {
+        ...structuredRequest,
+        assignmentId: AgentAssignmentId.make("text-balanced"),
+        task: {
+          id: AgentTaskId.make("text-balanced"),
+          title: "Review",
+          writeRepository: null,
+          predecessors: [],
+        },
+      } as const;
+      const text = yield* teams.write(manager, textRequest);
+      assert("assignment" in text && text.assignment.runId !== null);
+      assert.deepEqual(text.assignment.modelSelection, claudeWithEffort);
+      assert.equal((yield* waitForRun(text.assignment.runId)).run?.status, "completed");
+      const textProjection = yield* orchestrator.getThreadProjection(threadId);
+      assert.deepEqual(textProjection.runs.at(-1)?.modelSelection, claudeWithEffort);
+
+      yield* SubscriptionRef.set(quota, { primary: 1, claude: 95 });
+      const retry = yield* teams.write(manager, textRequest);
+      assert("assignment" in retry);
+      assert.equal(retry.assignment.runId, text.assignment.runId);
+      assert.equal(retry.assignment.outcome, "completed");
+      assert.deepEqual(retry.assignment.modelSelection, claudeWithEffort);
+
+      yield* teams.write(manager, {
+        action: "revise_profile",
+        agentId,
+        expectedRevision: 2,
+        profile: {
+          ...profile,
+          alternativeModelSelections: [claudeWithEffort, balancedAntigravity],
+        },
+      });
+      yield* SubscriptionRef.set(quota, { primary: 75, claude: 50, antigravity: 25 });
+      const antigravity = yield* teams.write(manager, {
+        ...textRequest,
+        assignmentId: AgentAssignmentId.make("antigravity-balanced"),
+        task: { ...textRequest.task, id: AgentTaskId.make("antigravity-balanced") },
+      });
+      assert("assignment" in antigravity && antigravity.assignment.runId !== null);
+      assert.deepEqual(antigravity.assignment.modelSelection, balancedAntigravity);
+      assert.equal((yield* waitForRun(antigravity.assignment.runId)).run?.status, "completed");
+      const { runs, providerThreads } = yield* orchestrator.getThreadProjection(threadId);
+      assert.lengthOf(runs, 3);
+      assert.deepEqual(runs.at(-1)?.modelSelection, balancedAntigravity);
+      assert.deepEqual(
+        (yield* Ref.get(captured)).map(
+          ({ providerThreadId }) =>
+            providerThreads.find(({ id }) => id === providerThreadId)?.providerInstanceId,
+        ),
+        [alternateInstanceId, claudeInstanceId, antigravityInstanceId],
+      );
+    }),
   );
 });
 
@@ -6401,6 +6682,7 @@ it.layer(
         assert.isNull(
           Option.getOrThrow(yield* assignments.getAssignment(lateAttempt.id)).settledAt,
         );
+        assert.isFalse(yield* assignments.hasOccupiedSlot);
         const lateResult = {
           type: "run.output.submit",
           commandId: CommandId.make("late-review-output"),

@@ -4,6 +4,7 @@ import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsage
 import { isProviderAvailable, type ServerProvider } from "@t3tools/contracts/server";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import { usageReports } from "@t3tools/provider-core/server/usageLimits";
+import { resolveSelectableModel } from "@t3tools/shared/model";
 import { planUsageWindows, usageWindowAppliesToModel } from "@t3tools/shared/usageLimits";
 
 const defaultPolicy = { reserveAt: 85, pauseAt: 90, maxAgeMs: 10 * 60_000 };
@@ -12,6 +13,27 @@ type ObservedWindow = {
   readonly window: ServerProviderUsageWindow;
   readonly checkedAt: string;
 };
+
+export function resolveAgentAlternative(
+  selection: ModelSelection,
+  provider: ServerProvider,
+): ModelSelection | undefined {
+  const slug = resolveSelectableModel(provider.driver, selection.model, provider.models);
+  const model = provider.models.find((entry) => entry.slug === slug);
+  if (model === undefined || slug === null) return;
+  const descriptors = model.capabilities?.optionDescriptors ?? [];
+  for (const { id, value } of selection.options ?? []) {
+    const descriptor = descriptors.find((entry) => entry.id === id);
+    if (descriptor === undefined) return;
+    if (
+      descriptor.type === "boolean"
+        ? typeof value !== "boolean"
+        : !descriptor.options.some((option) => option.id === value)
+    )
+      return;
+  }
+  return { ...selection, model: slug };
+}
 
 function sharesQuota(
   left: ServerProvider,

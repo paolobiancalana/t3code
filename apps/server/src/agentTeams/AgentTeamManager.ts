@@ -1,8 +1,9 @@
-import type { AgentAssignmentId } from "@t3tools/contracts/agentAssignment";
+import type { AgentAssignmentId, AgentTaskDelivery } from "@t3tools/contracts/agentAssignment";
 import {
   AgentAssignmentWaitReason,
   AgentTeamManagerError,
   type AgentAssignmentAdmission,
+  type AgentProviderCapacity,
   type AgentTeamBootstrap,
   type AgentTeamManagerRead,
   type AgentTeamManagerReadResult,
@@ -18,6 +19,7 @@ import {
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { resolveProjectProviderInstanceEnabled } from "@t3tools/contracts/settings";
+import { providerProfileInstructionProblem } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -33,11 +35,12 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
 
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
+import { supportsStrictOutputSchema } from "../orchestration-v2/runOutput.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AgentAssignments from "./AgentAssignments.ts";
-import { evaluateProviderCapacity } from "./AgentProviderCapacity.ts";
+import { evaluateProviderCapacity, resolveAgentAlternative } from "./AgentProviderCapacity.ts";
 import * as AgentRegistry from "./AgentRegistry.ts";
 
 export class AgentTeamManager extends Context.Service<
@@ -161,22 +164,81 @@ const make = Effect.gen(function* () {
     return assignment;
   });
 
-  const capacityForSelection = Effect.fn("AgentTeamManager.capacityForSelection")(function* (
+  const providerObservations = Effect.fn("AgentTeamManager.providerObservations")(function* (
     projectId: ProjectId,
-    selection: ModelSelection,
   ) {
-    const enabledForProject = resolveProjectProviderInstanceEnabled(
-      yield* settings.getSettings,
-      projectId,
-      selection.instanceId,
+    const currentSettings = yield* settings.getSettings;
+    const providers = yield* providerRegistry.getProviders;
+    const instances = yield* providerInstances.listInstances;
+    const now = yield* Clock.currentTimeMillis;
+    return {
+      providers,
+      instances,
+      capacityFor: (selection: ModelSelection) =>
+        evaluateProviderCapacity({
+          selection,
+          enabledForProject: resolveProjectProviderInstanceEnabled(
+            currentSettings,
+            projectId,
+            selection.instanceId,
+          ),
+          providers,
+          instances,
+          now,
+        }),
+    };
+  });
+
+  const evaluateCandidate = Effect.fn("AgentTeamManager.evaluateCandidate")(function* (
+    observations: Effect.Success<ReturnType<typeof providerObservations>>,
+    profile: AgentProfile,
+    delivery: AgentTaskDelivery | null,
+    requested: ModelSelection,
+    options: { readonly alternative: boolean; readonly pinned: boolean },
+  ) {
+    const provider = observations.providers.find(
+      ({ instanceId }) => instanceId === requested.instanceId,
     );
-    return evaluateProviderCapacity({
-      selection,
-      enabledForProject,
-      providers: yield* providerRegistry.getProviders,
-      instances: yield* providerInstances.listInstances,
-      now: yield* Clock.currentTimeMillis,
-    });
+    const selection =
+      options.alternative && provider ? resolveAgentAlternative(requested, provider) : requested;
+    const capacity = observations.capacityFor(selection ?? requested);
+    if (capacity.band !== "ordinary" && capacity.band !== "reserved") {
+      return { capacity, selection: requested };
+    }
+    const adapter = observations.instances.find(
+      ({ instanceId }) => instanceId === requested.instanceId,
+    )?.orchestrationAdapter;
+    const incompatibleCapacity: AgentProviderCapacity = {
+      instanceId: requested.instanceId,
+      model: requested.model,
+      band: "unavailable",
+      reason: "profile_incompatible",
+    };
+    const incompatible = { selection: requested, capacity: incompatibleCapacity };
+    if (
+      selection === undefined ||
+      adapter === undefined ||
+      (options.pinned && selection.model !== requested.model) ||
+      providerProfileInstructionProblem(
+        {
+          text: AgentRegistry.renderProfileInstructions(profile),
+          requirement: profile.instructionRequirement,
+        },
+        adapter.agentProfileInstructionChannel,
+        adapter.agentProfileInstructionByteLimit,
+      ) !== undefined
+    )
+      return incompatible;
+    if (delivery !== null && !profile.nativeTools.includes("t3_submit_output")) {
+      if (!supportsStrictOutputSchema(delivery.resultSchema)) return incompatible;
+      const capabilities = yield* Effect.option(adapter.getCapabilities());
+      if (
+        Option.isNone(capabilities) ||
+        capabilities.value.turns.supportsStrictOutputSchema !== true
+      )
+        return incompatible;
+    }
+    return { capacity, selection };
   });
 
   const requireInheritedGrants = Effect.fn("AgentTeamManager.requireInheritedGrants")(function* (
@@ -250,11 +312,22 @@ const make = Effect.gen(function* () {
       });
       if (Option.isNone(revision)) return yield* denied();
       if (input.action === "provider_capacity") {
+        const { modelSelection, alternativeModelSelections } = revision.value.profile;
+        const observations = yield* providerObservations(manager.projectId);
         return {
-          capacity: yield* capacityForSelection(
-            manager.projectId,
-            revision.value.profile.modelSelection,
-          ),
+          capacity: observations.capacityFor(modelSelection),
+          ...(alternativeModelSelections?.length
+            ? {
+                alternativeCapacity: alternativeModelSelections.map((selection) => {
+                  const provider = observations.providers.find(
+                    ({ instanceId }) => instanceId === selection.instanceId,
+                  );
+                  return observations.capacityFor(
+                    (provider && resolveAgentAlternative(selection, provider)) ?? selection,
+                  );
+                }),
+              }
+            : {}),
         };
       }
       return { agent, revision: revision.value };
@@ -395,19 +468,61 @@ const make = Effect.gen(function* () {
       return;
     }
     const { projectId, profile } = authorized.success;
-    const capacity = yield* capacityForSelection(projectId, profile.modelSelection);
     const { priority, taskId } = admission;
-    const usesReserve =
-      capacity.band === "reserved" &&
-      (priority === "review" ||
-        priority === "qa" ||
-        (priority === "unblock" && (yield* assignments.unblocksTask(taskId))));
-    if (capacity.band !== "ordinary" && !usesReserve) {
-      yield* assignments.recordAdmission(admission, capacity);
+    const task = yield* assignments.getTask(taskId);
+    if (Option.isNone(task) || task.value.completedAt !== null) {
+      yield* assignments.recordAdmission(admission, null, "task_unavailable");
+      return;
+    }
+    const reserveAllowed =
+      priority === "review" ||
+      priority === "qa" ||
+      (priority === "unblock" && (yield* assignments.unblocksTask(taskId)));
+    const observations = yield* providerObservations(projectId);
+    const requested = existing?.modelSelection ?? profile.modelSelection;
+    const primary = yield* evaluateCandidate(
+      observations,
+      profile,
+      task.value.delivery,
+      requested,
+      {
+        alternative:
+          requested.instanceId !== profile.modelSelection.instanceId ||
+          requested.model !== profile.modelSelection.model,
+        pinned: existing !== undefined,
+      },
+    );
+    const alternatives = existing
+      ? []
+      : yield* Effect.forEach(profile.alternativeModelSelections ?? [], (selection) =>
+          evaluateCandidate(observations, profile, task.value.delivery, selection, {
+            alternative: true,
+            pinned: false,
+          }),
+        );
+    const candidates = [primary, ...alternatives];
+    const selected = candidates
+      .filter(
+        ({ capacity }) =>
+          capacity.band === "ordinary" || (capacity.band === "reserved" && reserveAllowed),
+      )
+      .sort(
+        (left, right) =>
+          (left.capacity.window?.usedPercent ?? Infinity) -
+          (right.capacity.window?.usedPercent ?? Infinity),
+      )[0];
+    if (selected === undefined) {
+      const waits = candidates.map(({ capacity }) => capacity);
+      const firstReset = waits
+        .filter((capacity) => capacity.nextCheckAt !== undefined)
+        .sort((left, right) => Date.parse(left.nextCheckAt!) - Date.parse(right.nextCheckAt!))[0];
+      const reason =
+        firstReset ?? waits.find((capacity) => capacity.band !== "unavailable") ?? primary.capacity;
+      yield* assignments.recordAdmission(admission, reason);
       return;
     }
     yield* assignments.recordAdmission(admission, null);
-    const claimed = yield* Effect.result(assignments.claim(admission));
+    const claimed = yield* Effect.result(assignments.claim(admission, selected.selection));
     if (claimed._tag === "Success") return admission;
     const { failure } = claimed;
     if (!isAssignmentRejection(failure) || !isWaitReason(failure.reason)) return yield* failure;

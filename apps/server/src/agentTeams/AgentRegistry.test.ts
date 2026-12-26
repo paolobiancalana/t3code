@@ -217,6 +217,11 @@ it.effect(
         },
       };
       const competing = { ...predecessor, id: AgentTaskId.make("competing") };
+      const selectedModel = {
+        instanceId: ProviderInstanceId.make("claude"),
+        model: "test-model",
+        options: [{ id: "effort", value: "high" }],
+      };
       const initialClaims = [
         {
           id: AgentAssignmentId.make("first"),
@@ -329,7 +334,7 @@ it.effect(
         );
         const results = yield* Effect.forEach(
           initialClaims,
-          (claim) => Effect.result(assignments.claim(claim)),
+          (claim) => Effect.result(assignments.claim(claim, selectedModel)),
           {
             concurrency: 2,
           },
@@ -389,7 +394,8 @@ it.effect(
           waitCapacity: null,
         });
         assert.deepEqual(Option.getOrThrow(yield* assignments.getAssignment(winner.id)), winner);
-        assert.deepEqual(yield* assignments.claim(winner), winner);
+        assert.deepEqual(winner.modelSelection, selectedModel);
+        assert.deepEqual(yield* assignments.claim(winner, profile.modelSelection), winner);
         assert.deepEqual(
           yield* Effect.flip(assignments.claim({ ...winner, assignedBy: "another manager" })),
           reject("identity_conflict"),

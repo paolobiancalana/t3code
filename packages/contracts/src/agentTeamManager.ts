@@ -78,6 +78,7 @@ export const AgentProviderCapacity = Schema.Struct({
     "stale_above_threshold",
     "usage_access_required",
     "provider_unavailable",
+    "profile_incompatible",
   ]),
   window: Schema.optionalKey(ProviderCapacityWindow),
   nextCheckAt: Schema.optionalKey(IsoDateTime),
@@ -167,7 +168,10 @@ export const AgentTeamManagerReadResult = Schema.Union([
     assignment: AgentAssignment,
     pendingSuspension: Schema.optionalKey(AgentAssignmentSuspension),
   }),
-  Schema.Struct({ capacity: AgentProviderCapacity }),
+  Schema.Struct({
+    capacity: AgentProviderCapacity,
+    alternativeCapacity: Schema.optionalKey(Schema.Array(AgentProviderCapacity)),
+  }),
   Schema.Struct({ candidate: Schema.NullOr(AgentCandidate) }),
   Schema.Struct({ admission: AgentAssignmentAdmission }),
 ]);

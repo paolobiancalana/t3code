@@ -4103,14 +4103,11 @@ export const layerWithOptions = (
       ) => {
         const profile = input.agentProfileInstructions;
         if (profile == null) return Effect.void;
-        const reason =
-          channel === undefined
-            ? "unsupported"
-            : channel === "application" && profile.requirement === "system"
-              ? "system_unavailable"
-              : byteLimit !== undefined && Buffer.byteLength(profile.text, "utf8") > byteLimit
-                ? "size_limit"
-                : undefined;
+        const reason = ProviderAdapter.providerProfileInstructionProblem(
+          profile,
+          channel,
+          byteLimit,
+        );
         return reason === undefined
           ? Effect.void
           : Effect.fail(

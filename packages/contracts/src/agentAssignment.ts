@@ -10,6 +10,7 @@ import {
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
 import { OrchestrationV2RunOutput } from "./orchestrationV2.ts";
+import { ModelSelection } from "./modelSelection.ts";
 
 export const AgentTaskId = TrimmedNonEmptyString.pipe(Schema.brand("AgentTaskId"));
 export type AgentTaskId = typeof AgentTaskId.Type;
@@ -97,6 +98,7 @@ export const AgentAssignment = Schema.Struct({
   threadId: ThreadId,
   messageId: MessageId,
   profileRevision: PositiveInt,
+  modelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   attempt: PositiveInt,
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
   runId: Schema.NullOr(RunId),

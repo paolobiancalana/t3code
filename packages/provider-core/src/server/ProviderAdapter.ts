@@ -665,6 +665,18 @@ export interface ProviderAdapterProfileInstructions {
   readonly requirement: "system" | "application";
 }
 
+export function providerProfileInstructionProblem(
+  profile: ProviderAdapterProfileInstructions,
+  channel: ProviderAdapter["Service"]["agentProfileInstructionChannel"],
+  byteLimit?: number,
+) {
+  if (channel === undefined) return "unsupported";
+  if (channel === "application" && profile.requirement === "system") return "system_unavailable";
+  if (byteLimit !== undefined && Buffer.byteLength(profile.text, "utf8") > byteLimit)
+    return "size_limit";
+  return undefined;
+}
+
 export interface ProviderAdapterOpenSessionInput {
   readonly threadId: ThreadId;
   readonly providerSessionId: ProviderSessionId;

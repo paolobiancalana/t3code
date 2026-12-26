@@ -28,6 +28,7 @@ import {
   TrimmedNonEmptyString,
   type RunId,
 } from "@t3tools/contracts/baseSchemas";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES,
   OrchestrationV2RunOutput,
@@ -97,6 +98,7 @@ type AdmissionRequest = ClaimAgentAssignment & Pick<AgentAssignmentAdmission, "p
 
 const DELIVERY_MAX_BYTES = 16_384;
 const deliveryJson = Schema.fromJsonString(AgentTaskDelivery);
+const modelSelectionJson = Schema.fromJsonString(ModelSelection);
 const resultJson = Schema.fromJsonString(OrchestrationV2RunOutput);
 const waitCapacityJson = Schema.fromJsonString(AgentProviderCapacity);
 const equivalentDeliveries = Schema.toEquivalence(Schema.NullOr(AgentTaskDelivery));
@@ -145,6 +147,7 @@ export class AgentAssignments extends Context.Service<
     readonly getTask: (id: AgentTaskId) => Effect.Effect<Option.Option<AgentTask>, AssignmentError>;
     readonly claim: (
       input: ClaimAgentAssignment,
+      selection?: ModelSelection,
     ) => Effect.Effect<AgentAssignment, AssignmentError>;
     readonly getAdmission: (
       id: AgentAssignmentId,
@@ -235,7 +238,7 @@ const make = Effect.gen(function* () {
   const assignmentColumns = sql`
     id, task_id AS "taskId", agent_id AS "agentId", assigned_by AS "assignedBy",
     thread_id AS "threadId", ${AGENT_ASSIGNMENT_MESSAGE_PREFIX} || id AS "messageId",
-    profile_revision AS "profileRevision", attempt,
+    profile_revision AS "profileRevision", model_selection_json AS "modelSelection", attempt,
     worktree_path AS "worktreePath", run_id AS "runId", claimed_at AS "claimedAt",
     outcome, settled_at AS "settledAt", result_json AS result
   `;
@@ -243,6 +246,7 @@ const make = Effect.gen(function* () {
     Request: AgentAssignmentId,
     Result: Schema.Struct({
       ...AgentAssignment.fields,
+      modelSelection: Schema.NullOr(modelSelectionJson),
       result: Schema.NullOr(resultJson),
     }),
     execute: (id) => sql`SELECT ${assignmentColumns} FROM agent_assignments WHERE id = ${id}`,
@@ -619,7 +623,12 @@ const make = Effect.gen(function* () {
     Effect.mapError(assignmentError),
   );
   const hasOccupiedSlot = sql`
-    SELECT 1 FROM agent_assignments WHERE settled_at IS NULL AND run_id IS NOT NULL LIMIT 1
+    SELECT 1 FROM agent_assignments AS assignment
+    LEFT JOIN orchestration_v2_projection_runs AS run
+      ON run.run_id = assignment.run_id AND run.thread_id = assignment.thread_id
+    WHERE assignment.settled_at IS NULL AND assignment.run_id IS NOT NULL
+      AND (run.status IS NULL OR run.status IN ${sql.in(ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES)})
+    LIMIT 1
   `.pipe(
     Effect.map((rows) => rows.length !== 0),
     NodeSqliteClient.readOnly,
@@ -645,7 +654,7 @@ const make = Effect.gen(function* () {
   );
 
   const claim = Effect.fn("AgentAssignments.claim")(
-    function* (input: ClaimAgentAssignment) {
+    function* (input: ClaimAgentAssignment, selection?: ModelSelection) {
       const existing = yield* findAssignment(input.id);
       if (Option.isSome(existing)) {
         const assignment = existing.value;
@@ -691,14 +700,16 @@ const make = Effect.gen(function* () {
       yield* requireIdleThread(threadId);
       yield* requireRegisteredRepository(task.value.teamId, task.value.writeRepository);
       const claimedAt = DateTime.formatIso(yield* DateTime.now);
+      const encodedSelection =
+        selection === undefined ? null : yield* Schema.encodeEffect(modelSelectionJson)(selection);
       const rows = yield* sql`
         INSERT INTO agent_assignments (
           id, team_id, task_id, agent_id, assigned_by, thread_id, profile_revision,
-          attempt, write_repository, claimed_at
+          model_selection_json, attempt, write_repository, claimed_at
         )
         VALUES (
           ${input.id}, ${task.value.teamId}, ${input.taskId}, ${input.agentId}, ${input.assignedBy},
-          ${threadId}, ${profileRevision}, (
+          ${threadId}, ${profileRevision}, ${encodedSelection}, (
             SELECT COALESCE(MAX(attempt), 0) + 1 FROM agent_assignments WHERE task_id = ${input.taskId}
           ), ${task.value.writeRepository}, ${claimedAt}
         ) ON CONFLICT DO NOTHING
@@ -998,18 +1009,37 @@ const make = Effect.gen(function* () {
     readonly threadId: ThreadId;
     readonly runId: RunId;
   }) {
-    const candidates = yield* sql<{ readonly id: AgentAssignmentId }>`
-      SELECT assignment.id
+    const candidates = yield* sql<{
+      readonly id: AgentAssignmentId;
+      readonly outcome: AgentAssignmentOutcome;
+    }>`
+      SELECT assignment.id, CASE run.status
+        WHEN 'completed' THEN 'completed'
+        WHEN 'failed' THEN 'failed'
+        ELSE 'cancelled'
+      END AS outcome
       FROM agent_assignments AS assignment
       JOIN agent_tasks AS task ON task.id = assignment.task_id
       JOIN orchestration_v2_projection_runs AS run
         ON run.run_id = assignment.run_id AND run.thread_id = assignment.thread_id
-      WHERE assignment.settled_at IS NULL AND task.delivery_json IS NOT NULL
-        AND run.status = 'completed' AND json_type(run.payload_json, '$.output') = 'object'
+      LEFT JOIN agent_assignment_admissions AS admission ON admission.id = assignment.id
+      WHERE assignment.settled_at IS NULL AND (
+        (run.status = 'completed' AND (
+          (task.delivery_json IS NOT NULL AND json_type(run.payload_json, '$.output') = 'object') OR
+          (task.delivery_json IS NULL AND admission.id IS NOT NULL)
+        )) OR (
+          admission.id IS NOT NULL AND run.status IN ('failed', 'cancelled', 'interrupted', 'rolled_back')
+          AND NOT EXISTS (
+            SELECT 1 FROM agent_assignment_suspensions AS suspension
+            WHERE suspension.assignment_id = assignment.id AND suspension.run_id = run.run_id
+              AND suspension.withdrawn_at IS NULL
+          )
+        )
+      )
         ${run === undefined ? sql`` : sql`AND assignment.run_id = ${run.runId} AND assignment.thread_id = ${run.threadId}`}
     `.pipe(Effect.mapError((cause) => new AgentAssignmentStorageError({ cause })));
-    for (const { id } of candidates) {
-      yield* settle(id, "completed").pipe(
+    for (const { id, outcome } of candidates) {
+      yield* settle(id, outcome).pipe(
         Effect.catchTags({ AgentAssignmentRejected: () => Effect.void }),
       );
     }

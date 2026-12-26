@@ -15,6 +15,7 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
+  ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES,
   OrchestrationV2DomainEvent,
   OrchestrationV2ProviderGoal,
   OrchestrationV2ProviderThreadNativeMetadata,
@@ -740,7 +741,9 @@ const layerBase: Layer.Layer<
             });
           } else if (
             event.type === "run.updated" &&
-            event.payload.status === "completed" &&
+            !ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES.some(
+              (status) => status === event.payload.status,
+            ) &&
             assignmentIdForMessage(event.payload.userMessageId) !== undefined
           ) {
             yield* assignments.completeFromRun({

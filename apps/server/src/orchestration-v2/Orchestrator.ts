@@ -20898,7 +20898,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   : `Task: ${instruction}\nInput: ${escapeJsonPromptMarkup(taskInput)}`,
               ...(delivery === null ? {} : { outputSchema: delivery.resultSchema }),
               attachments: [],
-              modelSelection: revision.value.profile.modelSelection,
+              modelSelection: assignment.modelSelection ?? revision.value.profile.modelSelection,
               freshContext: true,
               dispatchMode: { type: "start_immediately" },
               createdBy: "agent",

@@ -558,6 +558,11 @@ const migrationEntries = [
   ],
   [196, "AgentAssignmentAdmissions", () => import("./Migrations/196_AgentAssignmentAdmissions.ts")],
   [197, "AgentAssignmentQueue", () => import("./Migrations/197_AgentAssignmentQueue.ts")],
+  [
+    198,
+    "AgentAssignmentModelSelection",
+    () => import("./Migrations/198_AgentAssignmentModelSelection.ts"),
+  ],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
