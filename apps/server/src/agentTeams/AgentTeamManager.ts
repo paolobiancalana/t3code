@@ -1,6 +1,8 @@
 import type { AgentAssignmentId } from "@t3tools/contracts/agentAssignment";
 import {
+  AgentAssignmentWaitReason,
   AgentTeamManagerError,
+  type AgentAssignmentAdmission,
   type AgentTeamBootstrap,
   type AgentTeamManagerRead,
   type AgentTeamManagerReadResult,
@@ -22,7 +24,11 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
 
@@ -49,6 +55,7 @@ export class AgentTeamManager extends Context.Service<
       managerThreadId: ThreadId,
       input: AgentTeamManagerWrite,
     ) => Effect.Effect<AgentTeamManagerWriteResult, AgentTeamManagerError>;
+    readonly startQueue: Effect.Effect<void, never, Scope.Scope>;
   }
 >()("t3/agentTeams/AgentTeamManager") {}
 
@@ -64,6 +71,7 @@ const unavailable = () =>
 const isManagerError = Schema.is(AgentTeamManagerError);
 const isRegistryRejection = Schema.is(AgentRegistry.AgentRegistryRejected);
 const isAssignmentRejection = Schema.is(AgentAssignments.AgentAssignmentRejected);
+const isWaitReason = Schema.is(AgentAssignmentWaitReason);
 
 const mapError = (error: unknown) => {
   if (isManagerError(error)) return error;
@@ -81,6 +89,8 @@ const make = Effect.gen(function* () {
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const settings = yield* ServerSettings.ServerSettingsService;
+  const queueLock = yield* Semaphore.make(1);
+  const queueWakeups = yield* Queue.sliding<void>(1);
 
   const findLocalThread = SqlSchema.findOneOption({
     Request: ThreadId,
@@ -207,7 +217,7 @@ const make = Effect.gen(function* () {
         const admission = Option.getOrUndefined(
           yield* assignments.getAdmission(input.assignmentId),
         );
-        if (admission?.waitCapacity != null) {
+        if (admission && (admission.waitCapacity !== null || admission.waitReason != null)) {
           const assignment = Option.getOrUndefined(
             yield* assignments.getAssignment(input.assignmentId),
           );
@@ -331,25 +341,13 @@ const make = Effect.gen(function* () {
           });
           if (Option.isNone(revision)) return yield* denied();
           yield* requireInheritedGrants(managerThreadId, revision.value.profile);
-          const capacity = yield* capacityForSelection(
-            manager.projectId,
-            revision.value.profile.modelSelection,
-          );
-          const priority = input.priority ?? "ordinary";
-          const usesReserve =
-            capacity.band === "reserved" &&
-            (priority === "review" ||
-              priority === "qa" ||
-              (priority === "unblock" && (yield* assignments.unblocksTask(claim.taskId))));
-          const waitCapacity = capacity.band === "ordinary" || usesReserve ? null : capacity;
-          const admission = yield* assignments.recordAdmission(
-            { ...claim, priority },
-            waitCapacity,
-          );
-          if (admission.cancelledAt !== null || admission.waitCapacity !== null) {
-            return { admission };
-          }
-          return { assignment: existing ?? (yield* assignments.claim(claim)) };
+          return {
+            admission: yield* assignments.recordAdmission(
+              { ...claim, priority: input.priority ?? "ordinary" },
+              null,
+              "queued",
+            ),
+          };
         }
       }
     },
@@ -357,38 +355,143 @@ const make = Effect.gen(function* () {
     Effect.mapError(mapError),
   );
 
+  const authorizedProfile = Effect.fn("AgentTeamManager.authorizedProfile")(function* (
+    threadId: ThreadId,
+    admission: AgentAssignmentAdmission,
+    claimedRevision: number | undefined,
+  ) {
+    const manager = yield* requireManager(threadId, "t3_agent_team_write");
+    if (`agent:${manager.agentId}` !== admission.assignedBy) return yield* denied();
+    const agent = yield* requireAgent(manager, admission.agentId);
+    if (agent.threadId === null) return yield* denied();
+    yield* requireProjectThread(agent.threadId, manager.projectId);
+    const revision = yield* registry.getRevision({
+      agentId: agent.id,
+      revision: claimedRevision ?? agent.currentRevision,
+    });
+    if (Option.isNone(revision)) return yield* denied();
+    yield* requireInheritedGrants(threadId, revision.value.profile);
+    return { projectId: manager.projectId, profile: revision.value.profile };
+  });
+
+  const tryClaim = Effect.fn("AgentTeamManager.tryClaim")(function* (
+    id: AgentAssignmentId,
+    managerThreadId: ThreadId | null,
+  ) {
+    const admission = Option.getOrUndefined(yield* assignments.getAdmission(id));
+    if (admission === undefined || admission.cancelledAt !== null) return;
+    const existing = Option.getOrUndefined(yield* assignments.getAssignment(id));
+    if (existing && (existing.runId !== null || existing.settledAt !== null)) return;
+    if (managerThreadId === null) {
+      yield* assignments.recordAdmission(admission, null, "manager_unavailable");
+      return;
+    }
+    const authorized = yield* Effect.result(
+      authorizedProfile(managerThreadId, admission, existing?.profileRevision),
+    );
+    if (authorized._tag === "Failure") {
+      if (!isManagerError(authorized.failure)) return yield* authorized.failure;
+      yield* assignments.recordAdmission(admission, null, "manager_unavailable");
+      return;
+    }
+    const { projectId, profile } = authorized.success;
+    const capacity = yield* capacityForSelection(projectId, profile.modelSelection);
+    const { priority, taskId } = admission;
+    const usesReserve =
+      capacity.band === "reserved" &&
+      (priority === "review" ||
+        priority === "qa" ||
+        (priority === "unblock" && (yield* assignments.unblocksTask(taskId))));
+    if (capacity.band !== "ordinary" && !usesReserve) {
+      yield* assignments.recordAdmission(admission, capacity);
+      return;
+    }
+    yield* assignments.recordAdmission(admission, null);
+    const claimed = yield* Effect.result(assignments.claim(admission));
+    if (claimed._tag === "Success") return admission;
+    const { failure } = claimed;
+    if (!isAssignmentRejection(failure) || !isWaitReason(failure.reason)) return yield* failure;
+    yield* assignments.recordAdmission(admission, null, failure.reason);
+  }, sql.withTransaction);
+
+  const drainQueue = Effect.fn("AgentTeamManager.drainQueue")(function* () {
+    if (yield* assignments.hasOccupiedSlot) {
+      yield* assignments.markSlotWaits;
+      return;
+    }
+    for (const { id, managerThreadId } of yield* assignments.listPendingAdmissions) {
+      const admission = yield* tryClaim(id, managerThreadId);
+      if (admission === undefined) continue;
+      const launch = yield* Effect.result(orchestrator.launchAgentAssignment(id));
+      if (launch._tag === "Success") {
+        yield* assignments.markSlotWaits;
+        return;
+      }
+      yield* Effect.logWarning("Could not launch an agent team assignment", launch.failure);
+      yield* assignments.recordAdmission(admission, null, "launch_failed");
+      if (yield* assignments.hasOccupiedSlot) return;
+    }
+  }, queueLock.withPermit);
+
+  const wakeQueue = Queue.offer(queueWakeups, undefined);
+  const startQueue = Effect.gen(function* () {
+    yield* providerRegistry.streamChanges.pipe(
+      Stream.runForEach(() => wakeQueue),
+      Effect.forkScoped,
+    );
+    yield* orchestrator.streamReactorEvents("lifecycle").pipe(
+      Stream.filter(
+        (event) =>
+          event.type === "run.updated" &&
+          (event.payload.status === "completed" ||
+            event.payload.status === "failed" ||
+            event.payload.status === "interrupted" ||
+            event.payload.status === "cancelled" ||
+            event.payload.status === "rolled_back"),
+      ),
+      Stream.runForEach(() => wakeQueue),
+      Effect.catch((cause) =>
+        Effect.logWarning("Agent assignment queue event stream closed", cause),
+      ),
+      Effect.forkScoped,
+    );
+    yield* drainQueue().pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not check the agent assignment queue", cause),
+      ),
+      Effect.andThen(Queue.take(queueWakeups).pipe(Effect.timeoutOption("30 seconds"))),
+      Effect.forever,
+      Effect.forkScoped,
+    );
+  });
+
   const write = Effect.fn("AgentTeamManager.write")(function* (
     managerThreadId: ThreadId,
     input: AgentTeamManagerWrite,
   ) {
     const result = yield* prepareWrite(managerThreadId, input);
     if (
-      !("assignment" in result) ||
-      result.assignment.runId !== null ||
-      result.assignment.settledAt !== null
+      input.action !== "assign" ||
+      !("admission" in result) ||
+      result.admission.cancelledAt !== null
     )
       return result;
-    // The durable claim survives a failed launch; Git and dispatch run outside the SQL transaction.
-    yield* orchestrator.launchAgentAssignment(result.assignment.id).pipe(
-      Effect.tapError((cause) =>
-        Effect.logWarning("Could not launch an agent team assignment", cause),
-      ),
-      Effect.mapError(
-        () =>
-          new AgentTeamManagerError({
-            code: "unavailable",
-            message: "The assignment is reserved. Retry the same assignment ID to launch it.",
-          }),
-      ),
+    yield* wakeQueue;
+    yield* drainQueue().pipe(Effect.mapError(mapError));
+    const launched = Option.getOrUndefined(
+      yield* assignments.getAssignment(input.assignmentId).pipe(Effect.mapError(mapError)),
     );
-    const launched = yield* assignments
-      .getAssignment(result.assignment.id)
+    if (launched && (launched.runId !== null || launched.settledAt !== null)) {
+      return { assignment: launched };
+    }
+    const wait = yield* assignments
+      .getAdmission(input.assignmentId)
       .pipe(Effect.mapError(mapError));
-    if (Option.isNone(launched)) return yield* unavailable();
-    return { assignment: launched.value };
+    if (Option.isNone(wait)) return yield* unavailable();
+    return { admission: wait.value };
   });
 
-  return AgentTeamManager.of({ bootstrap, read, write });
+  return AgentTeamManager.of({ bootstrap, read, write, startQueue });
 });
 
 export const layer = Layer.effect(AgentTeamManager, make);

@@ -815,6 +815,9 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   HostTimeZone.layer,
   layerThreadSettlementWorker,
   layerIdleCompactionWorker,
+  Layer.effectDiscard(
+    AgentTeamManager.AgentTeamManager.pipe(Effect.flatMap((teams) => teams.startQueue)),
+  ),
   RuntimeLayer.layerAgentAssignmentWorkspaceRelease,
   StorageCleanup.layer.pipe(
     Layer.provide(

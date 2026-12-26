@@ -103,6 +103,7 @@ import * as Context from "effect/Context";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -5413,38 +5414,41 @@ it.layer(layerSharedApplicationDataPlaneTest)("workflow agent steps", (it) => {
 
 const decodeManagerWriteResult = Schema.decodeUnknownEffect(AgentTeamManagerWriteResult);
 
-const AgentTeamTestQuota = Context.Service<Ref.Ref<number>>("AgentTeamTestQuota");
+const AgentTeamTestQuota =
+  Context.Service<SubscriptionRef.SubscriptionRef<number>>("AgentTeamTestQuota");
 
 const layerAgentCapacityProvider = Layer.effect(
   ProviderRegistry.ProviderRegistry,
   Effect.gen(function* () {
     const registry = yield* ProviderRegistry.ProviderRegistry;
     const quota = yield* AgentTeamTestQuota;
+    const getProviders = Effect.gen(function* () {
+      const checkedAt = DateTime.formatIso(yield* DateTime.now);
+      const usedPercent = yield* SubscriptionRef.get(quota);
+      return [
+        {
+          instanceId: modelSelection.instanceId,
+          driver,
+          enabled: true,
+          installed: true,
+          status: "ready",
+          auth: { status: "authenticated", type: "oauth" },
+          version: null,
+          checkedAt,
+          models: [],
+          slashCommands: [],
+          skills: [],
+          usageLimits: {
+            checkedAt,
+            windows: [{ id: "secondary", kind: "weekly", label: "Weekly", usedPercent }],
+          },
+        },
+      ] as const;
+    });
     return {
       ...registry,
-      getProviders: Effect.gen(function* () {
-        const checkedAt = DateTime.formatIso(yield* DateTime.now);
-        const usedPercent = yield* Ref.get(quota);
-        return [
-          {
-            instanceId: modelSelection.instanceId,
-            driver,
-            enabled: true,
-            installed: true,
-            status: "ready",
-            auth: { status: "authenticated", type: "oauth" },
-            version: null,
-            checkedAt,
-            models: [],
-            slashCommands: [],
-            skills: [],
-            usageLimits: {
-              checkedAt,
-              windows: [{ id: "secondary", kind: "weekly", label: "Weekly", usedPercent }],
-            },
-          },
-        ] as const;
-      }),
+      getProviders,
+      streamChanges: SubscriptionRef.changes(quota).pipe(Stream.mapEffect(() => getProviders)),
     };
   }),
 ).pipe(Layer.provide(ProviderRegistry.layerEmpty));
@@ -5464,7 +5468,7 @@ it.layer(
   McpHttpServer.layerAgentTeamToolkit.pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provideMerge(AgentTeamManager.layer.pipe(Layer.provide(layerAgentCapacityProvider))),
-    Layer.provideMerge(Layer.effect(AgentTeamTestQuota, Ref.make(87))),
+    Layer.provideMerge(Layer.effect(AgentTeamTestQuota, SubscriptionRef.make(87))),
     Layer.provideMerge(
       Layer.mergeAll(
         AgentRegistry.layer,
@@ -5509,8 +5513,10 @@ it.layer(
         const foreignProjectId = ProjectId.make("team-manager-foreign");
         const managerThreadId = ThreadId.make("team-manager");
         const workerThreadId = ThreadId.make("team-worker");
+        const queueThreadId = ThreadId.make("team-queue-worker");
         const foreignThreadId = ThreadId.make("team-foreign");
         const agentId = TeamAgentId.make("worker");
+        const queueAgentId = TeamAgentId.make("queue-worker");
         const nativeTools = ["t3_agent_team_read", "t3_agent_team_write"];
         const profile: AgentProfile = {
           instructions: "Review the candidate.",
@@ -5532,6 +5538,7 @@ it.layer(
         for (const [threadId, id] of [
           [managerThreadId, projectId],
           [workerThreadId, projectId],
+          [queueThreadId, projectId],
           [foreignThreadId, foreignProjectId],
         ] as const) {
           yield* orchestrator.dispatch({
@@ -5579,6 +5586,11 @@ it.layer(
         assert(crossProjectAdoption._tag === "AgentTeamManagerError");
         assert.equal(crossProjectAdoption.code, "denied");
         yield* writeRpc(adopt);
+        yield* writeRpc({
+          action: "create_agent",
+          agent: { id: queueAgentId, name: "Queue worker", profile },
+        });
+        yield* writeRpc({ ...adopt, threadId: queueThreadId, agentId: queueAgentId });
         const rejectedGrant = yield* Effect.flip(
           writeRpc({
             action: "revise_profile",
@@ -5743,10 +5755,10 @@ it.layer(
         const cancelled = yield* writeRpc(cancel);
         assert("admission" in cancelled);
         assert.isNotNull(cancelled.admission.cancelledAt);
-        yield* Ref.set(quota, 84);
+        yield* SubscriptionRef.set(quota, 84);
         assert.deepEqual(yield* writeRpc(ordinary), cancelled);
 
-        yield* Ref.set(quota, 90);
+        yield* SubscriptionRef.set(quota, 90);
         const paused = yield* writeRpc(request);
         assert("admission" in paused);
         assert.equal(paused.admission.waitCapacity?.band, "paused");
@@ -5755,7 +5767,7 @@ it.layer(
         assert.isTrue(Option.isNone(yield* assignments.getAssignment(assignmentId)));
         assert.lengthOf((yield* orchestrator.getThreadProjection(workerThreadId)).runs, 0);
 
-        yield* Ref.set(quota, 85);
+        yield* SubscriptionRef.set(quota, 85);
         const assigned = yield* call("t3_agent_team_write", request).pipe(
           Effect.ensuring(Deferred.succeed(releaseManager, undefined)),
         );
@@ -5772,6 +5784,41 @@ it.layer(
           suspensionId: AgentAssignmentSuspensionId.make("pause-review"),
           runId,
         } as const;
+        const followup = (
+          name: string,
+          priority: "ordinary" | "qa",
+          predecessors: readonly AgentTaskId[] = [],
+        ) => ({
+          ...request,
+          agentId: queueAgentId,
+          assignmentId: AgentAssignmentId.make(name),
+          priority,
+          task: { ...request.task, id: AgentTaskId.make(name), predecessors },
+        });
+        const firstOrdinary = followup("first-ordinary", "ordinary");
+        const blockedReview = followup("blocked-review", "qa", [ordinary.task.id]);
+        const freeReview = followup("ready-review", "qa");
+        const secondOrdinary = followup("second-ordinary", "ordinary");
+        for (const queuedRequest of [firstOrdinary, blockedReview, freeReview, secondOrdinary]) {
+          const held = yield* writeRpc(queuedRequest);
+          assert("admission" in held);
+          assert.equal(held.admission.waitReason, "slot_busy");
+          assert.isTrue(
+            Option.isNone(yield* assignments.getAssignment(queuedRequest.assignmentId)),
+          );
+        }
+        const queueSequence = yield* orchestrator.getThreadEventSequence(queueThreadId);
+        const queuedCompletions = orchestrator.streamReactorEvents("lifecycle", queueSequence).pipe(
+          Stream.filter((event) => event.threadId === queueThreadId),
+          Stream.filter(
+            (event) => event.type === "run.updated" && event.payload.status === "completed",
+          ),
+          Stream.map((event) =>
+            event.type === "run.updated" ? event.payload.userMessageId : null,
+          ),
+        );
+        const teams = yield* AgentTeamManager.AgentTeamManager;
+        yield* teams.startQueue;
         yield* Effect.gen(function* () {
           const unauthorized = yield* call("t3_agent_team_write", pauseRequest, foreignThreadId);
           assert.isTrue(unauthorized.isError);
@@ -5876,6 +5923,36 @@ it.layer(
             "requires a manager of this agent in its project",
           );
         }
+        const reviewCompletion = yield* queuedCompletions.pipe(Stream.runHead);
+        const reviewAssignment = Option.getOrThrow(
+          yield* assignments.getAssignment(freeReview.assignmentId),
+        );
+        assert.deepEqual(reviewCompletion, Option.some(reviewAssignment.messageId));
+        assert.equal(
+          Option.getOrThrow(yield* assignments.getAdmission(blockedReview.assignmentId)).waitReason,
+          "task_waiting",
+        );
+        assert.isTrue(Option.isNone(yield* assignments.getAssignment(firstOrdinary.assignmentId)));
+        yield* SubscriptionRef.set(quota, 84);
+        const completedInOrder = yield* queuedCompletions.pipe(
+          Stream.scan(
+            (): readonly MessageId[] => [],
+            (ids, id) => (id === null || ids.includes(id) ? ids : [...ids, id]),
+          ),
+          Stream.filter((ids) => ids.length === 3),
+          Stream.runHead,
+        );
+        const first = Option.getOrThrow(
+          yield* assignments.getAssignment(firstOrdinary.assignmentId),
+        );
+        const second = Option.getOrThrow(
+          yield* assignments.getAssignment(secondOrdinary.assignmentId),
+        );
+        assert.deepEqual(
+          completedInOrder,
+          Option.some([reviewAssignment.messageId, first.messageId, second.messageId]),
+        );
+        assert.isTrue(Option.isNone(yield* assignments.getAssignment(blockedReview.assignmentId)));
       }),
   );
 });

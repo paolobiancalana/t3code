@@ -289,7 +289,7 @@ it.effect(
         assert.isTrue(yield* assignments.unblocksTask(predecessor.id));
         yield* assignments.createTask(competing);
         const pending = yield* assignments.recordAdmission(pendingRequest, waitCapacity);
-        yield* assignments.recordAdmission(cancelledRequest, waitCapacity);
+        yield* assignments.recordAdmission(cancelledRequest, null, "queued");
         const cancelled = yield* assignments.cancelAdmission(cancelledRequest.id);
         assert.deepEqual(
           yield* Effect.flip(
@@ -371,6 +371,9 @@ it.effect(
         const assignments = yield* AgentAssignments.AgentAssignments;
         const sql = yield* SqlClient.SqlClient;
         assert.deepEqual(Option.getOrThrow(yield* assignments.getAdmission(pending.id)), pending);
+        assert.deepEqual(yield* assignments.listPendingAdmissions, [
+          { id: pending.id, managerThreadId: null },
+        ]);
         assert.deepEqual(
           yield* Effect.flip(assignments.claim(pendingRequest)),
           reject("admission_pending"),

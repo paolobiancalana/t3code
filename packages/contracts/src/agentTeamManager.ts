@@ -84,11 +84,26 @@ export const AgentProviderCapacity = Schema.Struct({
 });
 export type AgentProviderCapacity = typeof AgentProviderCapacity.Type;
 
+export const AgentAssignmentWaitReason = Schema.Literals([
+  "queued",
+  "slot_busy",
+  "task_waiting",
+  "task_unavailable",
+  "agent_unavailable",
+  "manager_unavailable",
+  "thread_busy",
+  "assignment_conflict",
+  "repository_unavailable",
+  "launch_failed",
+]);
+export type AgentAssignmentWaitReason = typeof AgentAssignmentWaitReason.Type;
+
 export const AgentAssignmentAdmission = Schema.Struct({
   ...ClaimAgentAssignment.fields,
   priority: AgentAssignmentPriority,
   requestedAt: IsoDateTime,
   waitCapacity: Schema.NullOr(AgentProviderCapacity),
+  waitReason: Schema.optionalKey(Schema.NullOr(AgentAssignmentWaitReason)),
   cancelledAt: Schema.NullOr(IsoDateTime),
 });
 export type AgentAssignmentAdmission = typeof AgentAssignmentAdmission.Type;
