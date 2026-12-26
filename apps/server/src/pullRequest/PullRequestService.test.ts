@@ -35,6 +35,7 @@ import {
 import {
   PullRequestProviderError,
   type ProviderChangeRequest,
+  type ProviderChangeRequestDetail,
   type PullRequestProviderApi,
 } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { makePullRequestServiceHarness } from "../../testkit/PullRequestServiceHarness.ts";
@@ -1230,18 +1231,112 @@ it.effect.each([
     }),
 );
 
+it.effect("gates team branch merges on the exact GitHub head and its checks", () =>
+  Effect.gen(function* () {
+    const repository = "acme/web";
+    const headBranch = "t3-agent/task-1";
+    const commitSha = "a".repeat(40);
+    const requiredCheck = {
+      name: "CI",
+      status: "success",
+      required: true,
+      description: null,
+      url: null,
+    } as const;
+    const ready = {
+      ...hostedChangeRequest("Reviewed candidate"),
+      headBranch,
+      headRepositoryNameWithOwner: repository,
+      headSha: commitSha,
+      behindBy: 0,
+      checks: [
+        requiredCheck,
+        { ...requiredCheck, name: "Advisory", status: "failure", required: false },
+      ],
+    } satisfies ProviderChangeRequestDetail;
+    let detail: ProviderChangeRequestDetail = ready;
+    const writes: Array<Parameters<PullRequestProviderApi["runAction"]>[0]> = [];
+    const provider = fakePullRequestProvider("github", {
+      getChangeRequest: () => Effect.succeed(detail),
+      getChangeRequestSummary: ({ number }) =>
+        Effect.succeed(number === 1 ? detail : changeRequest(number, detail.updatedAt)),
+      runAction: (input) =>
+        Effect.sync(() => {
+          writes.push(input);
+          return { ...ready, state: "merged", mergedAt: ready.updatedAt } as const;
+        }),
+    });
+    const actions = [...provider.capabilities.actions, "enable-auto-merge" as const];
+    const service = yield* makeService({
+      projects: [project({ id: "p1", title: "web", workspaceRoot: "/w", repository })],
+      providers: [
+        {
+          ...provider,
+          capabilities: { ...provider.capabilities, actions, stackActions: true },
+          getViewerPermissions: () =>
+            provider
+              .getViewerPermissions({ cwd: "/w", repository, host: "github.com", number: 1 })
+              .pipe(Effect.map((permissions) => ({ ...permissions, actions }))),
+        },
+      ],
+    });
+    const ref = { projectId: ProjectId.make("p1"), repository, number: 1 };
+    for (const action of ["merge", "enable-auto-merge"] as const) {
+      const error = yield* Effect.flip(service.runAction({ ...ref, action }));
+      assert.include(error.message, "integrate_candidate");
+    }
+    const stackError = yield* Effect.flip(
+      service.runAction({
+        ...ref,
+        number: 2,
+        stackNumber: 1,
+        action: "merge",
+        expectedStackHeads: [
+          { number: 1, headSha: commitSha },
+          { number: 2, headSha: commitSha },
+        ],
+      }),
+    );
+    assert.include(stackError.message, "integrate_candidate");
+    const request = { ...ref, headBranch, commitSha };
+    for (const [changes, reason] of [
+      [{ headSha: "b".repeat(40) }, "approved commit"],
+      [{ headRepositoryNameWithOwner: "foreign/web" }, "approved commit"],
+      [{ behindBy: 1 }, "current base branch"],
+      [{ autoMergeEnabled: true }, "deferred merge"],
+      [{ checks: [] }, "passing checks"],
+      [{ checks: [{ ...requiredCheck, status: "pending" }] }, "passing checks"],
+      [{ checks: [{ ...requiredCheck, status: "failure" }] }, "passing checks"],
+      [{ checksTruncated: true }, "passing checks"],
+    ] as const) {
+      detail = { ...ready, ...changes };
+      const error = yield* Effect.flip(service.mergeAgentCandidate(request));
+      assert.include(error.message, reason);
+    }
+    assert.isEmpty(writes);
+    detail = ready;
+    const merged = yield* service.mergeAgentCandidate(request);
+    assert.equal(merged.state, "merged");
+    assert.equal(merged.headSha, commitSha);
+    assert.lengthOf(writes, 1);
+    assert.equal(writes[0]?.expectedHeadSha, commitSha);
+    assert.isTrue(writes[0]?.requireImmediateMerge);
+  }),
+);
+
 it.effect("publishes a merge for immediate settlement only after host confirmation", () =>
   Effect.gen(function* () {
     const mergedAt = "2026-09-03T02:00:00.000Z";
     let state: "open" | "merged" = "open";
     let confirmationFails = false;
+    let wrote = false;
     const reference = { projectId: "p1" as ProjectId, repository: "acme/web", number: 1 };
     const service = yield* makeService({
       projects: [project({ id: "p1", title: "web", workspaceRoot: "/a", repository: "acme/web" })],
       providers: [
         fakePullRequestProvider(SourceControlProviderKind.make("github"), {
           getChangeRequestSummary: () =>
-            confirmationFails
+            confirmationFails && wrote
               ? Effect.fail(
                   new PullRequestProviderError({
                     provider: SourceControlProviderKind.make("github"),
@@ -1251,6 +1346,10 @@ it.effect("publishes a merge for immediate settlement only after host confirmati
                   }),
                 )
               : Effect.succeed({ ...changeRequest(1, mergedAt), state, mergedAt }),
+          runAction: () =>
+            Effect.sync(() => {
+              wrote = true;
+            }),
         }),
       ],
     });
@@ -1262,6 +1361,7 @@ it.effect("publishes a merge for immediate settlement only after host confirmati
     assert.isUndefined(yield* service.runAction({ ...reference, action: "merge" }));
     const queuedRefresh = Option.getOrThrow(yield* Stream.runHead(service.subscribeRefreshes));
     confirmationFails = true;
+    wrote = false;
     yield* service.runAction({ ...reference, action: "merge" });
     assert.isAbove(
       Option.getOrThrow(yield* Stream.runHead(service.subscribeRefreshes)),
@@ -1708,7 +1808,12 @@ it.effect("routes Azure reads and writes through the requested organization's ch
     };
     yield* service.summary(reference, { recoverTransientFailure: false });
     yield* service.runAction({ ...reference, action: "merge" });
-    assert.deepStrictEqual(seen, ["read /org-b web", "write /org-b web", "read /org-b web"]);
+    assert.deepStrictEqual(seen, [
+      "read /org-b web",
+      "read /org-b web",
+      "write /org-b web",
+      "read /org-b web",
+    ]);
   }),
 );
 

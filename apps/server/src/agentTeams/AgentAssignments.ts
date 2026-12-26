@@ -75,6 +75,7 @@ const rejections = {
   candidate_changed: "The candidate revision has changed.",
   candidate_evidence_invalid:
     "The attestation requires an independent completed assignment for this candidate.",
+  candidate_not_approved: "The current candidate requires a passed review and QA.",
   candidate_attestation_recorded:
     "This candidate revision already has an attestation for this role.",
   resource_conflict: "The assignment cannot be linked to these resources.",
@@ -238,6 +239,12 @@ export class AgentAssignments extends Context.Service<
       taskId: AgentTaskId,
       revision: number | null,
     ) => Effect.Effect<Option.Option<AgentCandidate>, AssignmentError>;
+    readonly requireApprovedCandidate: (input: {
+      readonly taskId: AgentTaskId;
+      readonly assignmentId: AgentAssignmentId;
+      readonly revision: number;
+      readonly commitSha: string;
+    }) => Effect.Effect<void, AssignmentError>;
     readonly publishCandidate: (
       input: PublishAgentCandidate,
       actor: string,
@@ -1357,6 +1364,32 @@ const make = Effect.gen(function* () {
     }
   });
 
+  const requireApprovedCandidate: AgentAssignments["Service"]["requireApprovedCandidate"] =
+    Effect.fn("AgentAssignments.requireApprovedCandidate")(function* ({
+      taskId,
+      assignmentId,
+      revision,
+      commitSha,
+    }) {
+      const candidate = Option.getOrUndefined(yield* getCandidate(taskId, null));
+      if (
+        candidate?.assignmentId !== assignmentId ||
+        candidate.revision !== revision ||
+        candidate.commitSha !== commitSha
+      ) {
+        return yield* new AgentAssignmentRejected({ reason: "candidate_changed" });
+      }
+      if (
+        !["review", "qa"].every((kind) =>
+          candidate.attestations.some(
+            (attestation) => attestation.kind === kind && attestation.verdict === "passed",
+          ),
+        )
+      ) {
+        return yield* new AgentAssignmentRejected({ reason: "candidate_not_approved" });
+      }
+    });
+
   const publishCandidate = Effect.fn("AgentAssignments.publishCandidate")(
     function* (input: PublishAgentCandidate, actor: string) {
       const author = yield* requireAssignment(input.assignmentId);
@@ -1491,6 +1524,7 @@ const make = Effect.gen(function* () {
     requestSuspension,
     withdrawManualSuspension,
     getCandidate,
+    requireApprovedCandidate,
     publishCandidate,
     recordCandidateAttestation,
     getLaunch,

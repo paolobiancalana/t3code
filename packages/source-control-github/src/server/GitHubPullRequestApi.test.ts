@@ -2332,6 +2332,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
         route([
           "query PullRequestActionState",
           actionState({
+            mergeStateStatus: action === "merge" ? "CLEAN" : "BLOCKED",
             baseRef: { compare: null, rules: branchRules([pullRequestRule("SQUASH")]) },
           }),
         ]);
@@ -2350,6 +2351,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
           ...pullRequestInput,
           action,
           expectedHeadSha: "reviewed",
+          ...(action === "merge" ? { requireImmediateMerge: true } : {}),
         });
         expect(
           variablesOf(action === "merge" ? "mergePullRequest(" : "enablePullRequestAutoMerge("),
@@ -2490,6 +2492,17 @@ layer("GitHubPullRequestApi.layer", (it) => {
         ...detailRoutes(answer),
       );
       const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const refused = yield* Effect.flip(
+        cli.runPullRequestAction({
+          ...pullRequestInput,
+          action: "merge",
+          expectedHeadSha: "reviewed",
+          requireImmediateMerge: true,
+        }),
+      );
+      expect(refused._tag).toBe("GitHubImmediateMergeRefusedError");
+      expect(variablesOf("enqueuePullRequest(")).toEqual([]);
+      expect(variablesOf("enablePullRequestAutoMerge(")).toEqual([]);
       const summary = yield* cli.runPullRequestAction({
         ...pullRequestInput,
         action: "merge",

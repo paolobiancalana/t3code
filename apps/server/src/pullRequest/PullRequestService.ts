@@ -1,3 +1,4 @@
+import { AGENT_ASSIGNMENT_BRANCH_PREFIX } from "@t3tools/contracts/agentAssignment";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
 import { parseDiffFilePaths } from "@t3tools/source-control-core/server/diffFileRevisions";
 import * as Cache from "effect/Cache";
@@ -196,6 +197,11 @@ const checksAskedAt = Symbol("pullRequestChecksAskedAt");
 const refillFailed = Symbol("pullRequestListRefillFailed");
 type CredentialRef = PullRequestRef & { readonly [credentialNamespace]?: string };
 
+interface AgentCandidateHead {
+  readonly headBranch: string;
+  readonly commitSha: string;
+}
+
 export class PullRequestService extends Context.Service<
   PullRequestService,
   {
@@ -334,6 +340,9 @@ export class PullRequestService extends Context.Service<
     readonly runAction: (
       input: PullRequestActionInput,
     ) => Effect.Effect<PullRequestSummary | undefined, PullRequestError>;
+    readonly mergeAgentCandidate: (
+      input: PullRequestRef & AgentCandidateHead,
+    ) => Effect.Effect<PullRequestSummary, PullRequestError>;
     /** Tails of the failing checks' logs, or only the named check's. */
     readonly checkLogs: (
       input: PullRequestRef & { readonly check?: string; readonly tailLines: number },
@@ -2770,8 +2779,105 @@ const make = Effect.gen(function* () {
     readonly repository: string;
     readonly summary: PullRequestSummary | undefined;
   };
+  const checkMergeCandidate = Effect.fn("PullRequestService.checkMergeCandidate")(function* (
+    project: SupportedProject,
+    input: PullRequestActionInput,
+    candidate: AgentCandidateHead | undefined,
+  ) {
+    if (input.action !== "merge" && input.action !== "enable-auto-merge") return undefined;
+    const ref = {
+      cwd: project.project.workspaceRoot,
+      host: project.host,
+      repository: project.repository,
+      number: input.number,
+    };
+    const refuse = (detail: string) =>
+      new PullRequestOperationError({ operation: "runAction", detail });
+    if (candidate === undefined) {
+      const readSummary: (
+        target: typeof ref,
+      ) => Effect.Effect<
+        Pick<ProviderChangeRequestSummary, "headBranch">,
+        PullRequestProviderError
+      > = project.api.getChangeRequestSummary ?? project.api.getChangeRequest;
+      const stackHeads = input.stackNumber === undefined ? [] : (input.expectedStackHeads ?? []);
+      const numbers = new Set([input.number, ...stackHeads.map(({ number }) => number)]);
+      yield* Effect.forEach(
+        numbers,
+        (number) =>
+          readSummary({ ...ref, number }).pipe(
+            Effect.mapError(toPullRequestError("runAction")),
+            Effect.flatMap(({ headBranch }) =>
+              headBranch.startsWith(AGENT_ASSIGNMENT_BRANCH_PREFIX)
+                ? Effect.fail(
+                    refuse("A team manager must integrate this branch with integrate_candidate."),
+                  )
+                : Effect.void,
+            ),
+          ),
+        { discard: true },
+      );
+      return undefined;
+    }
+    if (project.api.kind !== "github" || project.host !== "github.com") {
+      return yield* refuse("Agent candidate integration requires a GitHub.com pull request.");
+    }
+    if (
+      project.project.id !== input.projectId ||
+      project.project.repositoryIdentity?.canonicalKey.toLowerCase() !==
+        `github.com/${project.repository.toLowerCase()}`
+    ) {
+      return yield* refuse("The pull request must belong to the team's project repository.");
+    }
+    yield* project.api.forgetChangeRequestReads?.(ref) ?? Effect.void;
+    const change = yield* project.api
+      .getChangeRequest(ref)
+      .pipe(Effect.mapError(toPullRequestError("runAction")));
+    if (
+      change.headBranch !== candidate.headBranch ||
+      change.headRepositoryNameWithOwner?.toLowerCase() !== project.repository.toLowerCase() ||
+      change.headSha !== candidate.commitSha
+    ) {
+      return yield* refuse(
+        "The pull request must have the assignment's source branch and the approved commit in this repository.",
+      );
+    }
+    if (
+      change.state !== "open" ||
+      change.isDraft ||
+      change.autoMergeEnabled ||
+      change.mergeQueue ||
+      change.stack
+    ) {
+      return yield* refuse(
+        "Candidate integration requires an open, ready pull request outside stacks and deferred merge.",
+      );
+    }
+    if (change.behindBy !== 0) {
+      return yield* refuse(
+        "The candidate must include the current base branch. Publish and verify the updated commit.",
+      );
+    }
+    const required = change.checks.filter((check) => check.required === true);
+    const checks = required.length > 0 ? required : change.checks;
+    if (
+      change.checksTruncated === true ||
+      change.checks.some((check) => check.placeholder) ||
+      checks.length === 0 ||
+      checks.some((check) => check.status !== "success")
+    ) {
+      return yield* refuse("GitHub must report passing checks for the approved commit.");
+    }
+    if (change.mergeCapabilities.merge) return "merge" as const;
+    if (change.mergeCapabilities.squash) return "squash" as const;
+    return yield* refuse(
+      "Candidate integration requires a merge or squash strategy that preserves the verified tree.",
+    );
+  });
+
   const runAction = (
     input: PullRequestActionInput,
+    candidate?: AgentCandidateHead,
   ): Effect.Effect<ActionOutcome, PullRequestError> =>
     requireProject(input).pipe(
       Effect.flatMap((project): Effect.Effect<ActionOutcome, PullRequestError> => {
@@ -2883,12 +2989,15 @@ const make = Effect.gen(function* () {
                     ),
                   )
                 : Effect.succeed(false);
-            return pinnedHead(project, input, "runAction", viewer.headSha).pipe(
-              Effect.zipWith(mergeSettings, (expectedHeadSha, removeAgentCreditsOnMerge) => ({
-                expectedHeadSha,
-                removeAgentCreditsOnMerge,
-              })),
-              Effect.flatMap(({ expectedHeadSha, removeAgentCreditsOnMerge }) =>
+            return Effect.all({
+              expectedHeadSha:
+                candidate === undefined
+                  ? pinnedHead(project, input, "runAction", viewer.headSha)
+                  : Effect.succeed(candidate.commitSha),
+              removeAgentCreditsOnMerge: mergeSettings,
+              candidateMethod: checkMergeCandidate(project, input, candidate),
+            }).pipe(
+              Effect.flatMap(({ expectedHeadSha, removeAgentCreditsOnMerge, candidateMethod }) =>
                 project.api
                   .runAction({
                     cwd: project.project.workspaceRoot,
@@ -2902,7 +3011,11 @@ const make = Effect.gen(function* () {
                       ? {}
                       : { expectedStackHeads: input.expectedStackHeads }),
                     ...(expectedHeadSha === undefined ? {} : { expectedHeadSha }),
-                    ...(input.mergeMethod === undefined ? {} : { mergeMethod: input.mergeMethod }),
+                    ...(candidateMethod === undefined
+                      ? input.mergeMethod === undefined
+                        ? {}
+                        : { mergeMethod: input.mergeMethod }
+                      : { mergeMethod: candidateMethod, requireImmediateMerge: true }),
                     ...(input.updateMethod === undefined
                       ? {}
                       : { updateMethod: input.updateMethod }),
@@ -5155,13 +5268,14 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const runActionAndInvalidate: PullRequestService["Service"]["runAction"] = Effect.fn(
-    "PullRequestService.runActionAndInvalidate",
-  )(function* (input) {
+  const runActionAndInvalidate = Effect.fn("PullRequestService.runActionAndInvalidate")(function* (
+    input: PullRequestActionInput,
+    candidate?: AgentCandidateHead,
+  ) {
     const { project, ref } = yield* resolveCanonicalRef(input);
     yield* invalidateRefCache(ref);
     // A refusal (e.g. a merge conflict) means readers hold stale state, so refresh them too.
-    const { repository, summary } = yield* runAction(input).pipe(
+    const { repository, summary } = yield* runAction(input, candidate).pipe(
       Effect.ensuring(invalidateRefCache(ref)),
       Effect.tapError(() =>
         invalidateRefAndEmit(ref, "mutation", {
@@ -5201,6 +5315,21 @@ const make = Effect.gen(function* () {
       }
     }
     return input.replyWithSummary === true ? summary : undefined;
+  });
+
+  const mergeAgentCandidate: PullRequestService["Service"]["mergeAgentCandidate"] = Effect.fn(
+    "PullRequestService.mergeAgentCandidate",
+  )(function* ({ headBranch, commitSha, ...ref }) {
+    const summary = yield* runActionAndInvalidate(
+      { ...ref, action: "merge", replyWithSummary: true },
+      { headBranch, commitSha },
+    );
+    if (summary?.state === "merged") return summary;
+    return yield* new PullRequestOperationError({
+      operation: "runAction",
+      detail:
+        "GitHub did not confirm the candidate was merged. Check the pull request before retrying.",
+    });
   });
 
   const credentialCached =
@@ -5410,6 +5539,7 @@ const make = Effect.gen(function* () {
       Cache.get(changeBreakdownCache, refCacheKey(input)),
     ),
     runAction: runActionAndInvalidate,
+    mergeAgentCandidate,
     checkLogs,
     rerunChecks,
     update: invalidatedByMutation(update),

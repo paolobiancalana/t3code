@@ -371,8 +371,18 @@ class GitHubMergeMethodUnavailableError extends Schema.TaggedError<GitHubMergeMe
   }
 }
 
+class GitHubImmediateMergeRefusedError extends Schema.TaggedError<GitHubImmediateMergeRefusedError>()(
+  "GitHubImmediateMergeRefusedError",
+  { branch: Schema.String },
+) {
+  override get message(): string {
+    return `GitHub cannot merge immediately into ${this.branch}.`;
+  }
+}
+
 export type GitHubPullRequestApiError =
   | GitHubBranchDeletionRefusedError
+  | GitHubImmediateMergeRefusedError
   | GitHubMergeMethodUnavailableError
   | GitHubStackActionError
   | GitHubStackBranchedError
@@ -981,6 +991,7 @@ export class GitHubPullRequestApi extends Context.Service<
       readonly stackNumber?: number;
       readonly expectedStackHeads?: ReadonlyArray<PullRequestStackHead>;
       readonly expectedHeadSha?: string;
+      readonly requireImmediateMerge?: true;
       readonly removeAgentCreditsOnMerge?: boolean;
       readonly mergeMethod?: PullRequestMergeMethod;
       readonly updateMethod?: PullRequestUpdateMethod;
@@ -3833,6 +3844,12 @@ export const make = Effect.gen(function* () {
             );
         }
         const ready = IMMEDIATELY_MERGEABLE.has(state.mergeStateStatus);
+        if (
+          input.requireImmediateMerge &&
+          (state.isMergeQueueEnabled || !ready || state.stack != null)
+        ) {
+          return yield* new GitHubImmediateMergeRefusedError({ branch: state.baseRefName });
+        }
         if (state.isMergeQueueEnabled && (ready || !repository.autoMergeAllowed)) {
           return yield* client
             .EnqueuePullRequest({

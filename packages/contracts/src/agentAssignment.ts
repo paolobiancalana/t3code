@@ -56,6 +56,7 @@ export type AgentAssignmentSuspension = typeof AgentAssignmentSuspension.Type;
 
 export const AGENT_ASSIGNMENT_MESSAGE_PREFIX = "message:agent-assignment:";
 export const AGENT_ASSIGNMENT_RESUME_PREFIX = "message:agent-assignment-resume:";
+export const AGENT_ASSIGNMENT_BRANCH_PREFIX = "t3-agent/";
 
 export function isAgentAssignmentIdentifier(id: string): boolean {
   return (

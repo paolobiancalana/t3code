@@ -498,6 +498,8 @@ it.effect(
           expectedRevision: null,
         };
         const candidate = yield* assignments.publishCandidate(publish, "manager");
+        const requireApproval = assignments.requireApprovedCandidate(candidate);
+        assert.deepEqual(yield* Effect.flip(requireApproval), reject("candidate_not_approved"));
         const reviewer = retry.agentId === memberId ? agentId : memberId;
         const qaAgent = TeamAgentId.make("qa");
         const qaThread = ThreadId.make("qa-thread");
@@ -517,7 +519,7 @@ it.effect(
           name: string,
           agentId: typeof reviewer,
           kind: AgentCandidateAttestation["kind"],
-          commitSha = candidate.commitSha,
+          changes?: Partial<Pick<AgentCandidateAttestation, "revision" | "commitSha" | "verdict">>,
         ) =>
           Effect.gen(function* () {
             const taskId = AgentTaskId.make(name);
@@ -537,9 +539,10 @@ it.effect(
               value: {
                 taskId: candidate.taskId,
                 revision: candidate.revision,
-                commitSha,
+                commitSha: candidate.commitSha,
                 kind,
                 verdict: "passed",
+                ...changes,
               },
               submittedAt: "2026-01-01T00:00:00.000Z",
             });
@@ -563,16 +566,26 @@ it.effect(
             evidenceAssignmentId,
           });
         const proof = yield* record(ready.id);
+        assert.deepEqual(yield* Effect.flip(requireApproval), reject("candidate_not_approved"));
         assert.deepEqual(yield* record(ready.id), proof);
         const invalid = reject("candidate_evidence_invalid");
         const selfReview = yield* finishEvidence("self-review", retry.agentId, "qa");
         assert.deepEqual(yield* Effect.flip(record(selfReview.id)), invalid);
         const sameReviewer = yield* finishEvidence("same-reviewer", reviewer, "qa");
         assert.deepEqual(yield* Effect.flip(record(sameReviewer.id)), invalid);
-        const wrongSha = yield* finishEvidence("wrong-sha", qaAgent, "qa", "b".repeat(40));
+        const wrongSha = yield* finishEvidence("wrong-sha", qaAgent, "qa", {
+          commitSha: "b".repeat(40),
+        });
         assert.deepEqual(yield* Effect.flip(record(wrongSha.id)), invalid);
         const qa = yield* finishEvidence("qa", qaAgent, "qa");
         const proofs = [yield* record(qa.id), proof];
+        yield* requireApproval;
+        assert.deepEqual(
+          yield* Effect.flip(
+            assignments.requireApprovedCandidate({ ...candidate, commitSha: "b".repeat(40) }),
+          ),
+          reject("candidate_changed"),
+        );
         const updates = yield* Effect.forEach(
           ["c".repeat(40), "d".repeat(40)],
           (commitSha) =>
@@ -591,13 +604,33 @@ it.effect(
           [reject("candidate_changed")],
         );
         const next = accepted[0]!.success;
+        assert.deepEqual(yield* Effect.flip(requireApproval), reject("candidate_changed"));
         assert.deepEqual(next.attestations, []);
         assert.deepEqual(yield* Effect.flip(record(ready.id)), reject("candidate_changed"));
         assert.deepEqual(yield* assignments.publishCandidate(publish, "manager"), {
           ...candidate,
           attestations: proofs,
         });
-        return { candidate, proofs, next };
+        const nextRevision = { revision: next.revision, commitSha: next.commitSha };
+        const nextReview = yield* finishEvidence("review-next", reviewer, "review", nextRevision);
+        const failedQa = yield* finishEvidence("qa-next", qaAgent, "qa", {
+          ...nextRevision,
+          verdict: "failed",
+        });
+        const nextProofs = yield* Effect.forEach(
+          [failedQa.id, nextReview.id],
+          (evidenceAssignmentId) =>
+            assignments.recordCandidateAttestation({
+              assignmentId: retry.id,
+              candidateRevision: next.revision,
+              evidenceAssignmentId,
+            }),
+        );
+        assert.deepEqual(
+          yield* Effect.flip(assignments.requireApprovedCandidate(next)),
+          reject("candidate_not_approved"),
+        );
+        return { candidate, proofs, next: { ...next, attestations: nextProofs } };
       }).pipe(Effect.provide(agentLayer));
 
       yield* Effect.gen(function* () {

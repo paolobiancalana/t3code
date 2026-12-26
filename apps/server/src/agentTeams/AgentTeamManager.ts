@@ -44,7 +44,9 @@ import { isTerminalRunStatus } from "../orchestration-v2/ThreadManagementService
 import { supportsStrictOutputSchema } from "../orchestration-v2/runOutput.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import { PullRequestService } from "../pullRequest/PullRequestService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
 import * as AgentAssignments from "./AgentAssignments.ts";
 import * as AgentAssignmentSuspensions from "./AgentAssignmentSuspensions.ts";
 import { evaluateProviderCapacity, resolveAgentAlternative } from "./AgentProviderCapacity.ts";
@@ -78,6 +80,10 @@ const denied = () =>
 const unavailable = () =>
   new AgentTeamManagerError({ code: "unavailable", message: "Could not access the agent team." });
 
+const integrationRefused = (message: string) =>
+  new AgentTeamManagerError({ code: "invalid", message });
+type IntegrateCandidate = Extract<AgentTeamManagerWrite, { action: "integrate_candidate" }>;
+
 const isManagerError = Schema.is(AgentTeamManagerError);
 const isRegistryRejection = Schema.is(AgentRegistry.AgentRegistryRejected);
 const isAssignmentRejection = Schema.is(AgentAssignments.AgentAssignmentRejected);
@@ -100,6 +106,10 @@ const make = Effect.gen(function* () {
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const settings = yield* ServerSettings.ServerSettingsService;
+  const pullRequests = yield* PullRequestService;
+  const git = yield* GitVcsDriver;
+  // Keep the current revision stable through the hosted merge without holding a SQLite transaction.
+  const candidateLock = yield* Semaphore.make(1);
   const queueLock = yield* Semaphore.make(1);
   const queueWakeups = yield* Queue.sliding<void>(1);
 
@@ -353,7 +363,10 @@ const make = Effect.gen(function* () {
   );
 
   const prepareWrite = Effect.fn("AgentTeamManager.prepareWrite")(
-    function* (managerThreadId: ThreadId, input: AgentTeamManagerWrite) {
+    function* (
+      managerThreadId: ThreadId,
+      input: Exclude<AgentTeamManagerWrite, IntegrateCandidate>,
+    ) {
       const manager = yield* requireManager(managerThreadId, "t3_agent_team_write");
       const actor = `agent:${manager.agentId}`;
       if (input.action === "create_agent") {
@@ -699,10 +712,61 @@ const make = Effect.gen(function* () {
     }).pipe(Effect.forever, Effect.forkScoped);
   });
 
+  const integrateCandidate = Effect.fn("AgentTeamManager.integrateCandidate")(function* (
+    managerThreadId: ThreadId,
+    input: IntegrateCandidate,
+  ) {
+    const { assignmentId, candidateRevision, commitSha } = input;
+    const manager = yield* requireManager(managerThreadId, "t3_agent_team_write");
+    const author = yield* requireAssignmentAccess(manager, assignmentId);
+    yield* assignments.requireApprovedCandidate({
+      taskId: author.taskId,
+      assignmentId,
+      revision: candidateRevision,
+      commitSha,
+    });
+    const workspace = yield* assignments.getWorkspaceRelease(assignmentId);
+    if (workspace === null || workspace.projectId !== manager.projectId) {
+      return yield* integrationRefused(
+        "The candidate has no recorded source branch in this project.",
+      );
+    }
+    const head = yield* git
+      .resolveCommit({
+        cwd: workspace.repository,
+        revision: `refs/heads/${workspace.workspace.branch}`,
+      })
+      .pipe(
+        Effect.mapError(() =>
+          integrationRefused("The candidate's local source branch is unavailable."),
+        ),
+      );
+    if (head.commitSha !== commitSha) {
+      return yield* integrationRefused(
+        "The local source branch has moved. Publish the new candidate first.",
+      );
+    }
+    const merged = yield* pullRequests
+      .mergeAgentCandidate({
+        ...input.pullRequest,
+        projectId: manager.projectId,
+        headBranch: workspace.workspace.branch,
+        commitSha,
+      })
+      .pipe(Effect.mapError((error) => integrationRefused(error.message)));
+    return { integration: { candidateRevision, commitSha, url: merged.url } };
+  }, Effect.mapError(mapError));
+
   const write = Effect.fn("AgentTeamManager.write")(function* (
     managerThreadId: ThreadId,
     input: AgentTeamManagerWrite,
   ) {
+    if (input.action === "integrate_candidate") {
+      return yield* candidateLock.withPermit(integrateCandidate(managerThreadId, input));
+    }
+    if (input.action === "publish_candidate") {
+      return yield* candidateLock.withPermit(prepareWrite(managerThreadId, input));
+    }
     const result = yield* prepareWrite(managerThreadId, input);
     if (
       input.action === "request_suspension" ||

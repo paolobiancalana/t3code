@@ -741,6 +741,7 @@ const layerOrchestrationApplication = Layer.mergeAll(
   AgentTeamManager.layer.pipe(
     Layer.provide(AgentAssignmentSuspensions.layer),
     Layer.provide(Layer.merge(AgentRegistry.layer, AgentAssignments.layer)),
+    Layer.provide(layerPullRequestService.pipe(Layer.provide(RuntimeLayer.layerProjectService))),
   ),
 ).pipe(Layer.provideMerge(layerCheckpointStore), Layer.provideMerge(layerOrchestrationV2Runtime));
 

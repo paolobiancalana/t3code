@@ -52,6 +52,14 @@ export const layer = McpToolAccess.toLayer(AgentTeamToolkit, {
     "manage agent team assignments",
     ({ request }) =>
       Effect.gen(function* () {
+        if (request.action === "integrate_candidate") {
+          yield* McpInvocationContext.requireMcpCapability("pull-requests").pipe(
+            Effect.mapError(
+              (error) =>
+                new OrchestratorMcpFailure({ code: "capability_denied", message: error.message }),
+            ),
+          );
+        }
         const teams = yield* AgentTeamManager.AgentTeamManager;
         return yield* teams.write(yield* caller, request).pipe(Effect.mapError(refusal));
       }),

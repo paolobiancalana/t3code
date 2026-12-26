@@ -23,6 +23,7 @@ import {
 import { IsoDateTime, PositiveInt, RunId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 import { ServerProviderUsageWindow } from "./providerUsageLimits.ts";
+import { PullRequestRef } from "./pullRequest.ts";
 
 export class AgentTeamManagerError extends Schema.TaggedError<AgentTeamManagerError>()(
   "AgentTeamManagerError",
@@ -165,6 +166,13 @@ export const AgentTeamManagerWrite = Schema.Union([
     candidateRevision: PositiveInt,
     evidenceAssignmentId: AgentAssignmentId,
   }),
+  Schema.Struct({
+    action: Schema.Literal("integrate_candidate"),
+    assignmentId: AgentAssignmentId,
+    candidateRevision: PositiveInt,
+    commitSha: PublishAgentCandidate.fields.commitSha,
+    pullRequest: PullRequestRef.mapFields(Struct.pick(["host", "repository", "number"])),
+  }),
 ]);
 export type AgentTeamManagerWrite = typeof AgentTeamManagerWrite.Type;
 
@@ -192,6 +200,13 @@ export const AgentTeamManagerWriteResult = Schema.Union([
   Schema.Struct({ candidate: AgentCandidate }),
   Schema.Struct({ attestation: AgentCandidateAttestation }),
   Schema.Struct({ admission: AgentAssignmentAdmission }),
+  Schema.Struct({
+    integration: Schema.Struct({
+      candidateRevision: PositiveInt,
+      commitSha: PublishAgentCandidate.fields.commitSha,
+      url: TrimmedNonEmptyString,
+    }),
+  }),
 ]);
 export type AgentTeamManagerWriteResult = typeof AgentTeamManagerWriteResult.Type;
 

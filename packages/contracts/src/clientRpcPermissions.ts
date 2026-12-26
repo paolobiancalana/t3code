@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import { AgentTeamManagerWriteRpcInput } from "./agentTeamManager.ts";
 import { GitPreparePullRequestThreadInput, GitRunStackedActionInput } from "./git.ts";
 import {
   AuthAccessWriteScope,
@@ -128,11 +129,19 @@ export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 const decodePrepareThread = Schema.decodeUnknownSync(GitPreparePullRequestThreadInput);
 const decodeStackedAction = Schema.decodeUnknownSync(GitRunStackedActionInput);
 const decodeLinkPairing = Schema.decodeUnknownSync(PeerLinkLinkPairingInput);
+const decodeAgentTeamWrite = Schema.decodeUnknownSync(AgentTeamManagerWriteRpcInput);
 
 export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
+  if (
+    method === WS_METHODS.agentTeamsWrite &&
+    input !== undefined &&
+    decodeAgentTeamWrite(input).request.action === "integrate_candidate"
+  ) {
+    return [AuthOrchestrationOperateScope, AuthSourceControlWriteScope];
+  }
   if (method === WS_METHODS.gitPreparePullRequestThread && input !== undefined) {
     const payload = decodePrepareThread(input);
     if (payload.mode === "worktree" && payload.threadId !== undefined)

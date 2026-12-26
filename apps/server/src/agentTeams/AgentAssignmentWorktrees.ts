@@ -1,4 +1,7 @@
-import type { AgentAssignmentId } from "@t3tools/contracts/agentAssignment";
+import {
+  AGENT_ASSIGNMENT_BRANCH_PREFIX,
+  type AgentAssignmentId,
+} from "@t3tools/contracts/agentAssignment";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -152,7 +155,7 @@ const make = Effect.gen(function* () {
       worktreePath: path.join(folder, `${key.slice(0, 16)}-${token}`),
       previousPath,
       gitDirectory,
-      branch: `t3-agent/${key}`,
+      branch: `${AGENT_ASSIGNMENT_BRANCH_PREFIX}${key}`,
       baseCommit: commitSha,
       lockReason: `t3-assignment-${token}`,
     } satisfies Plan;

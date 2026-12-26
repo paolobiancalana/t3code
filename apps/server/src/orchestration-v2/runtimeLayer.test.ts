@@ -12,6 +12,8 @@ import * as AgentAssignmentSuspensions from "../agentTeams/AgentAssignmentSuspen
 import * as AgentAssignmentWorkspaceRelease from "../agentTeams/AgentAssignmentWorkspaceRelease.ts";
 import * as AgentRegistry from "../agentTeams/AgentRegistry.ts";
 import * as AgentTeamManager from "../agentTeams/AgentTeamManager.ts";
+import { PullRequestService } from "../pullRequest/PullRequestService.ts";
+import { makePullRequestServiceHarness } from "../../testkit/PullRequestServiceHarness.ts";
 import { AgentTeamManagerWriteResult } from "@t3tools/contracts/agentTeamManager";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -22,6 +24,7 @@ import {
   AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthSourceControlWriteScope,
 } from "@t3tools/contracts/auth";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
@@ -5526,6 +5529,14 @@ const layerAgentTeamManagement = McpHttpServer.layerAgentTeamToolkit.pipe(
       Layer.provide(AgentAssignmentSuspensions.layer),
       Layer.provide(Layer.merge(layerCheckpointStoreTest, ProjectStore.layer)),
       Layer.provide(layerAgentCapacityProvider),
+      Layer.provide(
+        Layer.effect(
+          PullRequestService,
+          makePullRequestServiceHarness({ providers: [] }).pipe(
+            Effect.map(({ service }) => service),
+          ),
+        ),
+      ),
     ),
   ),
   Layer.provideMerge(Layer.effect(AgentTeamTestQuota, SubscriptionRef.make({ primary: 87 }))),
@@ -5562,7 +5573,9 @@ it.layer(layerAgentTeamManagement)("agent team management", (it) => {
           AuthAccessWriteScope,
           AuthOrchestrationReadScope,
           AuthOrchestrationOperateScope,
+          AuthSourceControlWriteScope,
         ]);
+        const orchestrationOnlyRpc = yield* makeRpcClient([AuthOrchestrationOperateScope]);
         const readOnlyRpc = yield* makeRpcClient([AuthOrchestrationReadScope]);
         const mcp = yield* McpServer.McpServer;
         const projects = yield* ProjectService.ProjectService;
@@ -5738,7 +5751,12 @@ it.layer(layerAgentTeamManagement)("agent team management", (it) => {
         });
         yield* Effect.raceFirst(Deferred.await(managerStarted), Fiber.join(driveEffects));
 
-        const call = (name: string, request: Record<string, unknown>, threadId = managerThreadId) =>
+        const call = (
+          name: string,
+          request: Record<string, unknown>,
+          threadId = managerThreadId,
+          allowPullRequests = false,
+        ) =>
           mcp.callTool({ name, arguments: { request } }).pipe(
             Effect.provideService(McpInvocationContext.McpInvocationContext, {
               environmentId: EnvironmentId.make("test"),
@@ -5749,7 +5767,11 @@ it.layer(layerAgentTeamManagement)("agent team management", (it) => {
                 providerInstanceId: modelSelection.instanceId,
               },
               client: undefined,
-              capabilities: new Set(["orchestration"] as const),
+              capabilities: new Set(
+                allowPullRequests
+                  ? (["orchestration", "pull-requests"] as const)
+                  : (["orchestration"] as const),
+              ),
               issuedAt: 1,
               agentNativeTools: new Set(nativeTools),
             }),
@@ -5774,6 +5796,30 @@ it.layer(layerAgentTeamManagement)("agent team management", (it) => {
         assert.deepEqual(mcpCapacity.structuredContent, providerCapacity);
 
         const assignmentId = AgentAssignmentId.make("manager-review");
+        const integrateCandidate = {
+          action: "integrate_candidate",
+          assignmentId,
+          candidateRevision: 1,
+          commitSha: "a".repeat(40),
+          pullRequest: { repository: "acme/web", number: 1 },
+        } as const;
+        const missingCapability = yield* call("t3_agent_team_write", integrateCandidate);
+        assert.isTrue(missingCapability.isError);
+        assert.include(
+          JSON.stringify(missingCapability),
+          "does not grant the pull-requests capability",
+        );
+        const unknownMcpAssignment = yield* call(
+          "t3_agent_team_write",
+          integrateCandidate,
+          managerThreadId,
+          true,
+        );
+        assert.isTrue(unknownMcpAssignment.isError);
+        assert.include(
+          JSON.stringify(unknownMcpAssignment),
+          "requires a manager of this agent in its project",
+        );
         const request = {
           action: "assign",
           assignmentId,
@@ -5962,7 +6008,7 @@ it.layer(layerAgentTeamManagement)("agent team management", (it) => {
         const publishCandidate = {
           action: "publish_candidate",
           assignmentId,
-          commitSha: "a".repeat(40),
+          commitSha: integrateCandidate.commitSha,
           expectedRevision: null,
         } as const;
         const readOnlyCandidate = yield* Effect.flip(writeRpc(publishCandidate));
@@ -5976,6 +6022,17 @@ it.layer(layerAgentTeamManagement)("agent team management", (it) => {
         assert.isTrue(foreignCandidate.isError);
         const candidateView = yield* call("t3_agent_team_read", readCandidate);
         assert.deepEqual(candidateView.structuredContent, missingCandidate);
+        const missingProof = yield* Effect.flip(writeRpc(integrateCandidate));
+        assert(missingProof._tag === "AgentTeamManagerError");
+        assert.include(missingProof.message, "candidate revision has changed");
+        const missingScope = yield* Effect.flip(
+          orchestrationOnlyRpc[WS_METHODS.agentTeamsWrite]({
+            managerThreadId,
+            request: integrateCandidate,
+          }),
+        );
+        assert(missingScope._tag === "EnvironmentAuthorizationError");
+        assert.equal(missingScope.requiredPermission, AuthSourceControlWriteScope);
         for (const threadId of [workerThreadId, foreignThreadId]) {
           const refused = yield* call("t3_agent_team_read", readAssignment, threadId);
           assert.isTrue(refused.isError);
