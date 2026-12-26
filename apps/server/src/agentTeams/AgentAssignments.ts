@@ -151,6 +151,10 @@ export class AgentAssignments extends Context.Service<
       id: AgentAssignmentId,
       outcome: AgentAssignmentOutcome,
     ) => Effect.Effect<AgentAssignment, AssignmentError>;
+    readonly completeFromRun: (run?: {
+      readonly threadId: ThreadId;
+      readonly runId: RunId;
+    }) => Effect.Effect<void, AgentAssignmentStorageError>;
   }
 >()("t3/agentTeams/AgentAssignments") {}
 
@@ -579,7 +583,6 @@ const make = Effect.gen(function* () {
       if (assignment.settledAt !== null) {
         return yield* new AgentAssignmentRejected({ reason: "assignment_unavailable" });
       }
-      yield* requireIdleThread(assignment.threadId);
       const settledAt = DateTime.formatIso(yield* DateTime.now);
       let result: AgentAssignment["result"] = null;
       if (outcome === "completed") {
@@ -587,6 +590,7 @@ const make = Effect.gen(function* () {
         const run = yield* findCompletedRun(assignment);
         if (Option.isNone(task) || Option.isNone(run))
           return yield* new AgentAssignmentRejected({ reason: "result_unavailable" });
+        if (task.value.delivery === null) yield* requireIdleThread(assignment.threadId);
         result = run.value.result;
         if (
           task.value.delivery !== null &&
@@ -604,6 +608,8 @@ const make = Effect.gen(function* () {
         if (rows.length === 0) {
           return yield* new AgentAssignmentRejected({ reason: "result_unavailable" });
         }
+      } else {
+        yield* requireIdleThread(assignment.threadId);
       }
       const encodedResult = result === null ? null : yield* Schema.encodeEffect(resultJson)(result);
       yield* sql`
@@ -616,6 +622,27 @@ const make = Effect.gen(function* () {
     sql.withTransaction,
     Effect.mapError(assignmentError),
   );
+
+  const completeFromRun = Effect.fn("AgentAssignments.completeFromRun")(function* (run?: {
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+  }) {
+    const candidates = yield* sql<{ readonly id: AgentAssignmentId }>`
+      SELECT assignment.id
+      FROM agent_assignments AS assignment
+      JOIN agent_tasks AS task ON task.id = assignment.task_id
+      JOIN orchestration_v2_projection_runs AS run
+        ON run.run_id = assignment.run_id AND run.thread_id = assignment.thread_id
+      WHERE assignment.settled_at IS NULL AND task.delivery_json IS NOT NULL
+        AND run.status = 'completed' AND json_type(run.payload_json, '$.output') = 'object'
+        ${run === undefined ? sql`` : sql`AND assignment.run_id = ${run.runId} AND assignment.thread_id = ${run.threadId}`}
+    `.pipe(Effect.mapError((cause) => new AgentAssignmentStorageError({ cause })));
+    for (const { id } of candidates) {
+      yield* settle(id, "completed").pipe(
+        Effect.catchTags({ AgentAssignmentRejected: () => Effect.void }),
+      );
+    }
+  });
 
   return AgentAssignments.of({
     createTask,
@@ -638,6 +665,7 @@ const make = Effect.gen(function* () {
     assertWorkspaceDetachable,
     recordWorkspaceRelease,
     settle,
+    completeFromRun,
   });
 });
 

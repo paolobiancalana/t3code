@@ -2142,6 +2142,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const runtimePolicy = yield* RuntimePolicyV2;
   const agentRegistry = yield* AgentRegistry.AgentRegistry;
   const agentAssignments = yield* AgentAssignments.AgentAssignments;
+  yield* agentAssignments.completeFromRun().pipe(Effect.orDie);
   const agentWorktrees = yield* AgentAssignmentWorktrees.AgentAssignmentWorktrees;
   // Dispatch records the checkpoint root. ProviderTurnStartService discovers the live folders after commit.
   const resolveCheckpointCwd = (thread: OrchestrationV2AppThread, modelSelection: ModelSelection) =>

@@ -1,3 +1,5 @@
+import { assignmentIdForMessage } from "@t3tools/contracts/agentAssignment";
+import * as AgentAssignments from "../agentTeams/AgentAssignments.ts";
 import {
   CommandId,
   ProviderThreadId,
@@ -336,6 +338,7 @@ export class EventSinkV2 extends Context.Service<EventSinkV2, EventSinkV2Shape>(
 const layerBase: Layer.Layer<
   EventSinkV2,
   never,
+  | AgentAssignments.AgentAssignments
   | CommandReceiptStore.CommandReceiptStoreV2
   | EffectOutbox.EffectOutboxV2
   | EventStore.EventStoreV2
@@ -348,6 +351,7 @@ const layerBase: Layer.Layer<
   EventSinkV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const assignments = yield* AgentAssignments.AgentAssignments;
     const threadViewers = yield* ThreadViewers.ThreadViewers;
     const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
@@ -728,6 +732,23 @@ const layerBase: Layer.Layer<
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(function* (storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>) {
         yield* projectionStore.applyStoredEvents(storedEvents);
+        for (const { event } of storedEvents) {
+          if (event.type === "run.output-submitted") {
+            yield* assignments.completeFromRun({
+              threadId: event.threadId,
+              runId: event.payload.runId,
+            });
+          } else if (
+            event.type === "run.updated" &&
+            event.payload.status === "completed" &&
+            assignmentIdForMessage(event.payload.userMessageId) !== undefined
+          ) {
+            yield* assignments.completeFromRun({
+              threadId: event.threadId,
+              runId: event.payload.id,
+            });
+          }
+        }
         // Read lineage here, on the connection this transaction holds; see makeRunOutcomeRecorder.
         return yield* runOutcomes.prepare(storedEvents);
       });
@@ -1916,13 +1937,13 @@ const layerBase: Layer.Layer<
 );
 
 /** Share the worker's outbox instance: enqueue wakeups are in-memory. */
-export const layerFromStores = layerBase;
+export const layerFromStores = layerBase.pipe(Layer.provide(AgentAssignments.layer));
 
 export const layer: Layer.Layer<
   EventSinkV2,
   never,
   EventStore.EventStoreV2 | ProjectionStore.ProjectionStoreV2 | SqlClient.SqlClient
-> = layerBase.pipe(
+> = layerFromStores.pipe(
   Layer.provide(
     Layer.mergeAll(
       CommandReceiptStore.layer,

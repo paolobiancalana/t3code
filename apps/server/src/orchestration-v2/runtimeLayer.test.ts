@@ -5780,9 +5780,11 @@ it.layer(
             }),
             { runId: typedRun },
           );
+          assert.isNull(Option.getOrThrow(yield* assignments.getTask(typed.id)).completedAt);
         }).pipe(Effect.ensuring(Deferred.succeed(gate, undefined)));
         assert.equal(yield* waitForRun(typedRun), "completed");
-        const completed = yield* assignments.settle(typedAttempt.id, "completed");
+        const completed = Option.getOrThrow(yield* assignments.getAssignment(typedAttempt.id));
+        assert.equal(completed.outcome, "completed");
         assert.equal(completed.result?.value, true);
         assert.deepEqual(yield* assignments.settle(typedAttempt.id, "completed"), completed);
         assert.deepEqual(
@@ -5804,6 +5806,55 @@ it.layer(
           assert.notInclude(turn.text, "<assistant_citations>");
           assert.notInclude(turn.text, "$review");
         }
+
+        yield* Ref.set(outputGate, null);
+        const lateTask = yield* assignments.createTask({
+          ...request,
+          id: AgentTaskId.make("late-review"),
+        });
+        const lateAttempt = yield* assignments.claim({
+          ...claim,
+          taskId: lateTask.id,
+          id: AgentAssignmentId.make("late-review"),
+        });
+        const lateRun = yield* orchestrator.launchAgentAssignment(lateAttempt.id);
+        assert.equal(yield* waitForRun(lateRun), "completed");
+        assert.isNull(
+          Option.getOrThrow(yield* assignments.getAssignment(lateAttempt.id)).settledAt,
+        );
+        const lateResult = {
+          type: "run.output.submit",
+          commandId: CommandId.make("late-review-output"),
+          threadId,
+          runId: lateRun,
+          value: false,
+        } as const;
+        yield* orchestrator.dispatch(lateResult);
+        const lateCompleted = Option.getOrThrow(yield* assignments.getAssignment(lateAttempt.id));
+        assert.equal(lateCompleted.outcome, "completed");
+        assert.equal(lateCompleted.result?.value, false);
+        yield* orchestrator.dispatch(lateResult);
+        assert.deepEqual(
+          Option.getOrThrow(yield* assignments.getAssignment(lateAttempt.id)),
+          lateCompleted,
+        );
+        assert.lengthOf(yield* Ref.get(captured), turns.length + 3);
+
+        // The run and output can already exist when a database first enables event settlement.
+        const sql = yield* SqlClient.SqlClient;
+        yield* Effect.gen(function* () {
+          yield* sql`UPDATE agent_assignments SET outcome = NULL, settled_at = NULL, result_json = NULL WHERE id = ${lateAttempt.id}`;
+          yield* sql`UPDATE agent_tasks SET completed_at = NULL WHERE id = ${lateTask.id}`;
+        }).pipe(sql.withTransaction);
+        yield* assignments.completeFromRun();
+        const recovered = Option.getOrThrow(yield* assignments.getAssignment(lateAttempt.id));
+        assert.equal(recovered.outcome, "completed");
+        assert.deepEqual(recovered.result, lateCompleted.result);
+        yield* assignments.completeFromRun();
+        assert.deepEqual(
+          Option.getOrThrow(yield* assignments.getAssignment(lateAttempt.id)),
+          recovered,
+        );
       }).pipe(TestClock.withLive),
   );
   it.effect("recovers a registered assignment worktree and releases it after publication", () =>
