@@ -207,6 +207,7 @@ import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as AgentRegistry from "./agentTeams/AgentRegistry.ts";
 import * as AgentAssignments from "./agentTeams/AgentAssignments.ts";
 import * as AgentTeamManager from "./agentTeams/AgentTeamManager.ts";
+import * as AgentAssignmentSuspensions from "./agentTeams/AgentAssignmentSuspensions.ts";
 import * as AuthHttp from "./auth/http.ts";
 import * as ReplayMarkers from "./auth/replayMarkers.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
@@ -738,6 +739,7 @@ const layerOrchestrationApplication = Layer.mergeAll(
   CheckpointDiffQuery.layer,
   NativeChildWorkQuery.layer,
   AgentTeamManager.layer.pipe(
+    Layer.provide(AgentAssignmentSuspensions.layer),
     Layer.provide(Layer.merge(AgentRegistry.layer, AgentAssignments.layer)),
   ),
 ).pipe(Layer.provideMerge(layerCheckpointStore), Layer.provideMerge(layerOrchestrationV2Runtime));

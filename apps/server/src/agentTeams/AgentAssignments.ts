@@ -8,6 +8,7 @@ import {
   AgentCandidate,
   AgentCandidateAttestation,
   AgentCandidateVerdict,
+  AgentSuspensionCheckpoint,
   AgentTask,
   AgentTaskDelivery,
   AgentTaskId,
@@ -34,6 +35,7 @@ import {
   OrchestrationV2RunOutput,
 } from "@t3tools/contracts/orchestrationV2";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -96,10 +98,18 @@ export class AgentAssignmentStorageError extends Schema.TaggedError<AgentAssignm
 type AssignmentError = AgentAssignmentRejected | AgentAssignmentStorageError;
 type AdmissionRequest = ClaimAgentAssignment & Pick<AgentAssignmentAdmission, "priority">;
 
+export const ASSIGNMENT_CHECKPOINT_MESSAGE_PREFIX = "server:agent-assignment-checkpoint:";
+export const ASSIGNMENT_CHECKPOINT_HANDOFF = "T3_CHECKPOINT";
+
 const DELIVERY_MAX_BYTES = 16_384;
 const deliveryJson = Schema.fromJsonString(AgentTaskDelivery);
 const modelSelectionJson = Schema.fromJsonString(ModelSelection);
 const resultJson = Schema.fromJsonString(OrchestrationV2RunOutput);
+const suspensionCheckpointJson = Schema.fromJsonString(AgentSuspensionCheckpoint);
+const suspensionRow = Schema.Struct({
+  ...AgentAssignmentSuspension.fields,
+  checkpoint: Schema.NullOr(suspensionCheckpointJson),
+});
 const waitCapacityJson = Schema.fromJsonString(AgentProviderCapacity);
 const equivalentDeliveries = Schema.toEquivalence(Schema.NullOr(AgentTaskDelivery));
 const decodeCandidateVerdict = Schema.decodeUnknownOption(AgentCandidateVerdict);
@@ -173,6 +183,27 @@ export class AgentAssignments extends Context.Service<
     readonly getPendingSuspension: (
       id: AgentAssignmentId,
     ) => Effect.Effect<Option.Option<AgentAssignmentSuspension>, AssignmentError>;
+    readonly hasSuspensionBarrier: (threadId: ThreadId) => Effect.Effect<boolean, AssignmentError>;
+    readonly listSuspensionWork: Effect.Effect<
+      readonly {
+        readonly id: AgentAssignmentId;
+        readonly threadId: ThreadId;
+        readonly runId: RunId;
+      }[],
+      AssignmentError
+    >;
+    readonly requestSuspensionForProviderLimit: (
+      id: AgentAssignmentId,
+      runId: RunId,
+      rootNodeId: string,
+    ) => Effect.Effect<void, AssignmentError>;
+    readonly advanceSuspension: (
+      id: AgentAssignmentSuspensionId,
+      update:
+        | { readonly action: "stop" }
+        | { readonly action: "block"; readonly reason: string }
+        | { readonly action: "checkpoint"; readonly checkpoint: AgentSuspensionCheckpoint },
+    ) => Effect.Effect<boolean, AssignmentError>;
     readonly requestSuspension: (
       input: RequestAgentAssignmentSuspension,
     ) => Effect.Effect<AgentAssignmentSuspension, AssignmentError>;
@@ -269,11 +300,13 @@ const make = Effect.gen(function* () {
     suspension.id, suspension.assignment_id AS "assignmentId", suspension.run_id AS "runId",
     suspension.reason, suspension.requested_by AS "requestedBy",
     suspension.requested_at AS "requestedAt", suspension.checkpoint_deadline_at AS "checkpointDeadlineAt",
-    suspension.withdrawn_at AS "withdrawnAt", suspension.withdrawn_by AS "withdrawnBy"
+    suspension.withdrawn_at AS "withdrawnAt", suspension.withdrawn_by AS "withdrawnBy",
+    suspension.stop_requested_at AS "stopRequestedAt", suspension.checkpoint_json AS "checkpoint",
+    suspension.block_reason AS "blockReason"
   `;
   const findSuspension = SqlSchema.findOneOption({
     Request: AgentAssignmentSuspensionId,
-    Result: AgentAssignmentSuspension,
+    Result: suspensionRow,
     execute: (id) => sql`
       SELECT ${suspensionColumns} FROM agent_assignment_suspensions AS suspension
       WHERE suspension.id = ${id}
@@ -281,7 +314,7 @@ const make = Effect.gen(function* () {
   });
   const findPendingSuspension = SqlSchema.findOneOption({
     Request: AgentAssignmentId,
-    Result: AgentAssignmentSuspension,
+    Result: suspensionRow,
     execute: (id) => sql`
       SELECT ${suspensionColumns} FROM agent_assignment_suspensions AS suspension
       JOIN agent_assignments AS assignment ON assignment.id = suspension.assignment_id
@@ -403,9 +436,27 @@ const make = Effect.gen(function* () {
     Request: Schema.Struct({ threadId: ThreadId, runId: AgentAssignment.fields.runId }),
     Result: Schema.Struct({ result: Schema.NullOr(resultJson) }),
     execute: ({ threadId, runId }) => sql`
-      SELECT json_extract(payload_json, '$.output') AS result
-      FROM orchestration_v2_projection_runs
-      WHERE thread_id = ${threadId} AND run_id = ${runId} AND status = 'completed'
+      SELECT json_extract(run.payload_json, '$.output') AS result
+      FROM orchestration_v2_projection_runs AS run
+      WHERE run.thread_id = ${threadId} AND run.run_id = ${runId} AND run.status = 'completed'
+        AND (
+          json_type(run.payload_json, '$.output') = 'object'
+          OR NOT EXISTS (
+            SELECT 1 FROM agent_assignment_suspensions AS suspension
+            JOIN orchestration_v2_projection_messages AS steer
+              ON steer.message_id = ${ASSIGNMENT_CHECKPOINT_MESSAGE_PREFIX} || suspension.id
+              AND steer.run_id = run.run_id AND steer.thread_id = run.thread_id
+            WHERE suspension.run_id = run.run_id AND suspension.withdrawn_at IS NULL
+              AND ${ASSIGNMENT_CHECKPOINT_HANDOFF} = (
+                SELECT substr(ltrim(json_extract(answer.payload_json, '$.text')), 1,
+                  length(${ASSIGNMENT_CHECKPOINT_HANDOFF}))
+                FROM orchestration_v2_projection_messages AS answer
+                WHERE answer.run_id = run.run_id AND answer.thread_id = run.thread_id
+                  AND answer.role = 'assistant' AND answer.streaming = 0
+                ORDER BY answer.updated_at DESC, answer.message_id DESC LIMIT 1
+              )
+          )
+        )
     `,
   });
   const requireAssignment = Effect.fn("AgentAssignments.requireAssignment")(function* (
@@ -627,7 +678,15 @@ const make = Effect.gen(function* () {
     LEFT JOIN orchestration_v2_projection_runs AS run
       ON run.run_id = assignment.run_id AND run.thread_id = assignment.thread_id
     WHERE assignment.settled_at IS NULL AND assignment.run_id IS NOT NULL
-      AND (run.status IS NULL OR run.status IN ${sql.in(ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES)})
+      AND assignment.suspended_at IS NULL
+      AND (
+        run.status IS NULL OR run.status IN ${sql.in(ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES)}
+        OR EXISTS (
+          SELECT 1 FROM agent_assignment_suspensions AS suspension
+          WHERE suspension.assignment_id = assignment.id AND suspension.run_id = run.run_id
+            AND suspension.withdrawn_at IS NULL
+        )
+      )
     LIMIT 1
   `.pipe(
     Effect.map((rows) => rows.length !== 0),
@@ -781,7 +840,12 @@ const make = Effect.gen(function* () {
 
       const now = yield* DateTime.now;
       const requestedAt = DateTime.formatIso(now);
-      const checkpointDeadlineAt = DateTime.formatIso(DateTime.add(now, { seconds: 90 }));
+      const graceSeconds = yield* Config.Int("T3CODE_AGENT_CHECKPOINT_GRACE_SECONDS").pipe(
+        Config.withDefault(90),
+      );
+      const checkpointDeadlineAt = DateTime.formatIso(
+        DateTime.add(now, { seconds: Math.max(0, graceSeconds) }),
+      );
       const inserted = yield* sql`
         INSERT INTO agent_assignment_suspensions (
           id, assignment_id, run_id, reason, requested_by, requested_at, checkpoint_deadline_at
@@ -793,7 +857,7 @@ const make = Effect.gen(function* () {
       if (inserted.length === 0) {
         return yield* new AgentAssignmentRejected({ reason: "suspension_conflict" });
       }
-      return { ...input, requestedAt, checkpointDeadlineAt, withdrawnAt: null, withdrawnBy: null };
+      return Option.getOrThrow(yield* findSuspension(id));
     },
     sql.withTransaction,
     Effect.mapError(assignmentError),
@@ -817,9 +881,13 @@ const make = Effect.gen(function* () {
       const withdrawnAt = DateTime.formatIso(yield* DateTime.now);
       const changed = yield* sql`
         UPDATE agent_assignment_suspensions SET withdrawn_at = ${withdrawnAt}, withdrawn_by = ${actor}
-        WHERE id = ${id} AND withdrawn_at IS NULL AND EXISTS (
-          SELECT 1 FROM agent_assignments
-          WHERE id = ${assignmentId} AND run_id = ${suspension.runId} AND settled_at IS NULL
+        WHERE id = ${id} AND withdrawn_at IS NULL AND stop_requested_at IS NULL
+          AND checkpoint_json IS NULL AND EXISTS (
+          SELECT 1 FROM agent_assignments AS assignment
+          JOIN orchestration_v2_projection_runs AS run
+            ON run.run_id = assignment.run_id AND run.thread_id = assignment.thread_id
+          WHERE assignment.id = ${assignmentId} AND assignment.run_id = ${suspension.runId}
+            AND assignment.settled_at IS NULL AND run.status IN ${sql.in(ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES)}
         )
         RETURNING id
       `;
@@ -827,6 +895,100 @@ const make = Effect.gen(function* () {
         return yield* new AgentAssignmentRejected({ reason: "suspension_unavailable" });
       }
       return { ...suspension, withdrawnAt, withdrawnBy: actor };
+    },
+    sql.withTransaction,
+    Effect.mapError(assignmentError),
+  );
+
+  const listSuspensionWork = sql<{
+    readonly id: AgentAssignmentId;
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+  }>`
+    SELECT assignment.id, assignment.thread_id AS "threadId", assignment.run_id AS "runId"
+    FROM agent_assignments AS assignment
+    JOIN orchestration_v2_projection_runs AS run
+      ON run.run_id = assignment.run_id AND run.thread_id = assignment.thread_id
+    LEFT JOIN agent_assignment_suspensions AS suspension ON suspension.assignment_id = assignment.id
+      AND suspension.run_id = run.run_id AND suspension.withdrawn_at IS NULL
+    WHERE assignment.settled_at IS NULL AND assignment.suspended_at IS NULL AND (
+      suspension.id IS NOT NULL OR (
+        run.status IN ${sql.in(ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES)} AND EXISTS (
+          SELECT 1 FROM agent_assignment_admissions AS admission WHERE admission.id = assignment.id
+        )
+      )
+    )
+  `.pipe(NodeSqliteClient.readOnly, Effect.mapError(assignmentError));
+
+  const hasSuspensionBarrier = Effect.fn("AgentAssignments.hasSuspensionBarrier")(
+    function* (threadId: ThreadId) {
+      const rows = yield* sql`
+        SELECT 1 FROM agent_assignments AS assignment
+        JOIN agent_assignment_suspensions AS suspension ON suspension.assignment_id = assignment.id
+          AND suspension.run_id = assignment.run_id AND suspension.withdrawn_at IS NULL
+        WHERE assignment.thread_id = ${threadId} AND assignment.settled_at IS NULL
+          AND suspension.stop_requested_at IS NOT NULL
+        LIMIT 1
+      `;
+      return rows.length !== 0;
+    },
+    NodeSqliteClient.readOnly,
+    Effect.mapError(assignmentError),
+  );
+
+  const requestSuspensionForProviderLimit = Effect.fn(
+    "AgentAssignments.requestSuspensionForProviderLimit",
+  )(function* (id: AgentAssignmentId, runId: RunId, rootNodeId: string) {
+    const now = DateTime.formatIso(yield* DateTime.now);
+    yield* sql`
+      INSERT INTO agent_assignment_suspensions (
+        id, assignment_id, run_id, reason, requested_by, requested_at, checkpoint_deadline_at
+      )
+      SELECT ${`quota:${runId}`}, assignment.id, ${runId}, 'quota', 'quota-policy', ${now}, ${now}
+      FROM agent_assignments AS assignment
+      JOIN agent_assignment_admissions AS admission ON admission.id = assignment.id
+      WHERE assignment.id = ${id} AND assignment.run_id = ${runId} AND assignment.settled_at IS NULL
+        AND 'usage_limit' = (
+          SELECT json_extract(item.payload_json, '$.failure.class')
+          FROM orchestration_v2_projection_turn_items AS item
+          WHERE item.run_id = ${runId} AND item.thread_id = assignment.thread_id
+            AND item.node_id = ${rootNodeId} AND item.type = 'error'
+          ORDER BY item.ordinal DESC LIMIT 1
+        )
+      ON CONFLICT DO NOTHING
+    `;
+  }, Effect.mapError(assignmentError));
+
+  const advanceSuspension: AgentAssignments["Service"]["advanceSuspension"] = Effect.fn(
+    "AgentAssignments.advanceSuspension",
+  )(
+    function* (id, update) {
+      const suspension = Option.getOrUndefined(yield* findSuspension(id));
+      if (!suspension || suspension.withdrawnAt !== null || suspension.checkpoint !== null)
+        return false;
+      const assignment = yield* requireAssignment(suspension.assignmentId);
+      if (assignment.settledAt !== null || assignment.runId !== suspension.runId) return false;
+      if (update.action === "checkpoint") {
+        yield* requireIdleThread(assignment.threadId);
+        const checkpoint = yield* Schema.encodeEffect(suspensionCheckpointJson)(update.checkpoint);
+        yield* sql`
+        UPDATE agent_assignments SET suspended_at = ${update.checkpoint.capturedAt}
+        WHERE id = ${assignment.id}
+      `;
+        yield* sql`
+        UPDATE agent_assignment_suspensions SET checkpoint_json = ${checkpoint}, block_reason = NULL
+        WHERE id = ${id}
+      `;
+      } else if (update.action === "stop") {
+        const now = DateTime.formatIso(yield* DateTime.now);
+        yield* sql`
+        UPDATE agent_assignment_suspensions SET stop_requested_at = ${now}
+        WHERE id = ${id} AND stop_requested_at IS NULL
+      `;
+      } else if (update.reason !== suspension.blockReason) {
+        yield* sql`UPDATE agent_assignment_suspensions SET block_reason = ${update.reason} WHERE id = ${id}`;
+      }
+      return true;
     },
     sql.withTransaction,
     Effect.mapError(assignmentError),
@@ -1023,7 +1185,7 @@ const make = Effect.gen(function* () {
       JOIN orchestration_v2_projection_runs AS run
         ON run.run_id = assignment.run_id AND run.thread_id = assignment.thread_id
       LEFT JOIN agent_assignment_admissions AS admission ON admission.id = assignment.id
-      WHERE assignment.settled_at IS NULL AND (
+      WHERE assignment.settled_at IS NULL AND assignment.suspended_at IS NULL AND (
         (run.status = 'completed' AND (
           (task.delivery_json IS NOT NULL AND json_type(run.payload_json, '$.output') = 'object') OR
           (task.delivery_json IS NULL AND admission.id IS NOT NULL)
@@ -1165,6 +1327,10 @@ const make = Effect.gen(function* () {
       NodeSqliteClient.readOnly,
       Effect.mapError(assignmentError),
     ),
+    listSuspensionWork,
+    hasSuspensionBarrier,
+    requestSuspensionForProviderLimit,
+    advanceSuspension,
     requestSuspension,
     withdrawManualSuspension,
     getCandidate,

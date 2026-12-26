@@ -743,9 +743,17 @@ const layerBase: Layer.Layer<
             event.type === "run.updated" &&
             !ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES.some(
               (status) => status === event.payload.status,
-            ) &&
-            assignmentIdForMessage(event.payload.userMessageId) !== undefined
+            )
           ) {
+            const id = assignmentIdForMessage(event.payload.userMessageId);
+            if (id === undefined) continue;
+            if (event.payload.status === "failed" && event.payload.rootNodeId !== null) {
+              yield* assignments.requestSuspensionForProviderLimit(
+                id,
+                event.payload.id,
+                event.payload.rootNodeId,
+              );
+            }
             yield* assignments.completeFromRun({
               threadId: event.threadId,
               runId: event.payload.id,

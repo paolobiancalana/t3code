@@ -1,4 +1,8 @@
-import type { AgentAssignmentId, AgentTaskDelivery } from "@t3tools/contracts/agentAssignment";
+import {
+  AgentAssignmentSuspensionId,
+  type AgentAssignmentId,
+  type AgentTaskDelivery,
+} from "@t3tools/contracts/agentAssignment";
 import {
   AgentAssignmentWaitReason,
   AgentTeamManagerError,
@@ -35,11 +39,13 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
 
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
+import { isTerminalRunStatus } from "../orchestration-v2/ThreadManagementService.ts";
 import { supportsStrictOutputSchema } from "../orchestration-v2/runOutput.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AgentAssignments from "./AgentAssignments.ts";
+import * as AgentAssignmentSuspensions from "./AgentAssignmentSuspensions.ts";
 import { evaluateProviderCapacity, resolveAgentAlternative } from "./AgentProviderCapacity.ts";
 import * as AgentRegistry from "./AgentRegistry.ts";
 
@@ -88,6 +94,7 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const registry = yield* AgentRegistry.AgentRegistry;
   const assignments = yield* AgentAssignments.AgentAssignments;
+  const suspensions = yield* AgentAssignmentSuspensions.AgentAssignmentSuspensions;
   const orchestrator = yield* OrchestratorV2;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
@@ -549,6 +556,42 @@ const make = Effect.gen(function* () {
   }, queueLock.withPermit);
 
   const wakeQueue = Queue.offer(queueWakeups, undefined);
+  const processSuspensions = Effect.fn("AgentTeamManager.processSuspensions")(function* () {
+    let hasPending = false;
+    for (const { id, threadId, runId } of yield* assignments.listSuspensionWork) {
+      const { thread, runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"], {
+        runIds: [runId],
+      });
+      const run = runs[0];
+      if (run === undefined) continue;
+      let request = Option.getOrUndefined(yield* assignments.getPendingSuspension(id));
+      if (request === undefined && !isTerminalRunStatus(run.status)) {
+        const capacity = (yield* providerObservations(thread.projectId)).capacityFor(
+          run.modelSelection,
+        );
+        if (capacity.band !== "paused") continue;
+        const requested = yield* Effect.result(
+          assignments.requestSuspension({
+            id: AgentAssignmentSuspensionId.make(`quota:${runId}`),
+            assignmentId: id,
+            runId,
+            reason: "quota",
+            requestedBy: "quota-policy",
+          }),
+        );
+        if (requested._tag === "Failure") {
+          if (!isAssignmentRejection(requested.failure)) return yield* requested.failure;
+          continue;
+        }
+        request = requested.success;
+      }
+      if (request === undefined || request.checkpoint != null) continue;
+      hasPending = true;
+      yield* suspensions.advance(request, thread, run);
+    }
+    return hasPending;
+  });
+
   const startQueue = Effect.gen(function* () {
     yield* providerRegistry.streamChanges.pipe(
       Stream.runForEach(() => wakeQueue),
@@ -557,12 +600,9 @@ const make = Effect.gen(function* () {
     yield* orchestrator.streamReactorEvents("lifecycle").pipe(
       Stream.filter(
         (event) =>
-          event.type === "run.updated" &&
-          (event.payload.status === "completed" ||
-            event.payload.status === "failed" ||
-            event.payload.status === "interrupted" ||
-            event.payload.status === "cancelled" ||
-            event.payload.status === "rolled_back"),
+          event.type === "checkpoint.captured" ||
+          event.type === "run.output-submitted" ||
+          (event.type === "run.updated" && isTerminalRunStatus(event.payload.status)),
       ),
       Stream.runForEach(() => wakeQueue),
       Effect.catch((cause) =>
@@ -570,14 +610,23 @@ const make = Effect.gen(function* () {
       ),
       Effect.forkScoped,
     );
-    yield* drainQueue().pipe(
-      Effect.catch((cause) =>
-        Effect.logWarning("Could not check the agent assignment queue", cause),
-      ),
-      Effect.andThen(Queue.take(queueWakeups).pipe(Effect.timeoutOption("30 seconds"))),
-      Effect.forever,
-      Effect.forkScoped,
-    );
+    yield* Effect.gen(function* () {
+      const hasPending = yield* processSuspensions().pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not advance agent assignment suspensions", cause).pipe(
+            Effect.as(true),
+          ),
+        ),
+      );
+      yield* drainQueue().pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not check the agent assignment queue", cause),
+        ),
+      );
+      yield* Queue.take(queueWakeups).pipe(
+        Effect.timeoutOption(hasPending ? "5 seconds" : "30 seconds"),
+      );
+    }).pipe(Effect.forever, Effect.forkScoped);
   });
 
   const write = Effect.fn("AgentTeamManager.write")(function* (
@@ -585,6 +634,9 @@ const make = Effect.gen(function* () {
     input: AgentTeamManagerWrite,
   ) {
     const result = yield* prepareWrite(managerThreadId, input);
+    if (input.action === "request_suspension" || input.action === "withdraw_suspension") {
+      yield* wakeQueue;
+    }
     if (
       input.action !== "assign" ||
       !("admission" in result) ||

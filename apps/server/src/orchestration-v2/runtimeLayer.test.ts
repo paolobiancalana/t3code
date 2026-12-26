@@ -8,6 +8,7 @@ import {
 import { AgentTeamId, TeamAgentId, type AgentProfile } from "@t3tools/contracts/agentProfile";
 import { GitCommandError } from "@t3tools/contracts/git";
 import * as AgentAssignments from "../agentTeams/AgentAssignments.ts";
+import * as AgentAssignmentSuspensions from "../agentTeams/AgentAssignmentSuspensions.ts";
 import * as AgentAssignmentWorkspaceRelease from "../agentTeams/AgentAssignmentWorkspaceRelease.ts";
 import * as AgentRegistry from "../agentTeams/AgentRegistry.ts";
 import * as AgentTeamManager from "../agentTeams/AgentTeamManager.ts";
@@ -58,6 +59,7 @@ import { canSuggestPrompt } from "@t3tools/provider-core/server/promptSuggestion
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as ConfigProvider from "effect/ConfigProvider";
 import { assert, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import type { ApplicationStoredEvent } from "@t3tools/contracts/applicationEvent";
@@ -5517,21 +5519,27 @@ const layerAgentRuntimeTest = Layer.merge(
   Layer.provideMerge(layerServerConfig),
 );
 
-it.layer(
-  McpHttpServer.layerAgentTeamToolkit.pipe(
-    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-    Layer.provideMerge(AgentTeamManager.layer.pipe(Layer.provide(layerAgentCapacityProvider))),
-    Layer.provideMerge(Layer.effect(AgentTeamTestQuota, SubscriptionRef.make({ primary: 87 }))),
-    Layer.provideMerge(
-      Layer.mergeAll(
-        AgentRegistry.layer,
-        AgentAssignments.layer,
-        RuntimeLayer.layerAgentAssignmentWorkspaceRelease,
-      ),
+const layerAgentTeamManagement = McpHttpServer.layerAgentTeamToolkit.pipe(
+  Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+  Layer.provideMerge(
+    AgentTeamManager.layer.pipe(
+      Layer.provide(AgentAssignmentSuspensions.layer),
+      Layer.provide(Layer.merge(layerCheckpointStoreTest, ProjectStore.layer)),
+      Layer.provide(layerAgentCapacityProvider),
     ),
-    Layer.provideMerge(layerAgentRuntimeTest),
   ),
-)("agent team management", (it) => {
+  Layer.provideMerge(Layer.effect(AgentTeamTestQuota, SubscriptionRef.make({ primary: 87 }))),
+  Layer.provideMerge(
+    Layer.mergeAll(
+      AgentRegistry.layer,
+      AgentAssignments.layer,
+      RuntimeLayer.layerAgentAssignmentWorkspaceRelease,
+    ),
+  ),
+  Layer.provideMerge(layerAgentRuntimeTest),
+);
+
+it.layer(layerAgentTeamManagement)("agent team management", (it) => {
   it.effect(
     "uses scoped team RPCs to configure a manager and persists its MCP assignment result",
     () =>
@@ -6008,7 +6016,188 @@ it.layer(
         assert.isTrue(Option.isNone(yield* assignments.getAssignment(blockedReview.assignmentId)));
       }),
   );
+});
 
+it.layer(layerAgentTeamManagement)("agent assignment suspension", (it) => {
+  it.effect("suspends a quota-limited assignment and verifies its uncommitted checkpoint", () =>
+    Effect.gen(function* () {
+      const teams = yield* AgentTeamManager.AgentTeamManager;
+      const assignments = yield* AgentAssignments.AgentAssignments;
+      const projects = yield* ProjectService.ProjectService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const quota = yield* AgentTeamTestQuota;
+      const fs = yield* FileSystem.FileSystem;
+      const git = yield* GitVcsDriver.GitVcsDriver;
+      const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const runGit = (args: readonly string[]) =>
+        git.execute({ cwd, args, operation: "test.suspension" });
+      yield* runGit(["init", "-b", "main"]);
+      yield* runGit([
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Base",
+      ]);
+      const projectId = ProjectId.make("agent-suspension");
+      const manager = ThreadId.make("suspension-manager");
+      const threadId = ThreadId.make("suspension-worker");
+      const agentId = TeamAgentId.make(threadId);
+      yield* projects.create({
+        commandId: CommandId.make("suspension-project"),
+        projectId,
+        title: "Suspension project",
+        workspaceRoot: cwd,
+      });
+      for (const id of [manager, threadId]) {
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${id}:create`),
+          threadId: id,
+          createdBy: "user",
+          creationSource: "web",
+          projectId,
+          title: id,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: "main",
+          worktreePath: null,
+        });
+      }
+      const profile = {
+        instructions: "Prepare the candidate.",
+        instructionRequirement: "application",
+        modelSelection,
+        humanChannel: "manager",
+        outputMode: "structured",
+        nativeTools: [],
+        teamMcpServers: [],
+      } satisfies AgentProfile;
+      yield* teams.bootstrap(
+        {
+          threadId: manager,
+          team: { id: AgentTeamId.make(projectId), projectId, name: "Suspension" },
+          root: {
+            id: TeamAgentId.make(manager),
+            name: "Manager",
+            profile: {
+              ...profile,
+              nativeTools: ["t3_agent_team_read", "t3_agent_team_write"],
+            },
+          },
+        },
+        "test",
+      );
+      yield* teams.write(manager, {
+        action: "create_agent",
+        agent: { id: agentId, name: "Worker", profile },
+      });
+      yield* teams.write(manager, { action: "adopt_thread", agentId, threadId });
+
+      const captured = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const started = yield* Deferred.make<void>();
+      const saved = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
+      const file = `${cwd}/in-progress.txt`;
+      const adapter = makeCapturingCodexAdapter(captured, {
+        modelSelection,
+        response: "Unreachable",
+        holdTurn: fs
+          .writeFileString(file, "Keep the local work\n")
+          .pipe(
+            Effect.orDie,
+            Effect.andThen(Deferred.succeed(started, undefined)),
+            Effect.andThen(Deferred.await(release)),
+          ),
+      });
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          vi.spyOn(orchestrationAdapter, "openSession").mockImplementation(adapter.openSession),
+        ),
+        (spy) =>
+          Effect.sync(() => {
+            spy.mockRestore();
+          }),
+      );
+      const advance = assignments.advanceSuspension;
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          vi
+            .spyOn(assignments, "advanceSuspension")
+            .mockImplementation((id, change) =>
+              advance(id, change).pipe(
+                Effect.tap((changed) =>
+                  changed && change.action === "checkpoint"
+                    ? Deferred.succeed(saved, undefined)
+                    : Effect.void,
+                ),
+              ),
+            ),
+        ),
+        (spy) =>
+          Effect.sync(() => {
+            spy.mockRestore();
+          }),
+      );
+      yield* SubscriptionRef.set(quota, { primary: 25 });
+      yield* teams.startQueue.pipe(
+        Effect.provideService(
+          ConfigProvider.ConfigProvider,
+          ConfigProvider.fromUnknown({ T3CODE_AGENT_CHECKPOINT_GRACE_SECONDS: 0 }),
+        ),
+      );
+      const drive = yield* Effect.forever(
+        Effect.raceAll(EffectOutbox.EFFECT_LANES.map(worker.awaitWork)).pipe(
+          Effect.andThen(worker.drain()),
+        ),
+      ).pipe(Effect.forkScoped);
+      const assignmentId = AgentAssignmentId.make("interrupted-by-quota");
+      const taskId = AgentTaskId.make("interrupted-by-quota");
+      const accepted = yield* teams.write(manager, {
+        action: "assign",
+        agentId,
+        assignmentId,
+        task: { id: taskId, title: "Prepare a patch", writeRepository: null, predecessors: [] },
+      });
+      assert("assignment" in accepted && accepted.assignment.runId !== null);
+      yield* Effect.raceFirst(Deferred.await(started), Fiber.join(drive)).pipe(
+        Effect.timeout("5 seconds"),
+      );
+      assert.isTrue(yield* assignments.hasOccupiedSlot);
+      yield* SubscriptionRef.set(quota, { primary: 93 });
+      yield* Effect.raceFirst(Deferred.await(saved), Fiber.join(drive)).pipe(
+        Effect.timeout("12 seconds"),
+      );
+      const managed = yield* teams.read(manager, { action: "assignment", assignmentId });
+      assert("assignment" in managed);
+      const checkpoint = managed.pendingSuspension?.checkpoint;
+      assert(checkpoint != null);
+      assert.equal(managed.pendingSuspension?.reason, "quota");
+      assert.equal(managed.assignment.runId, accepted.assignment.runId);
+      assert.isNull(managed.assignment.settledAt);
+      assert.isNull(Option.getOrThrow(yield* assignments.getTask(taskId)).completedAt);
+      assert.isFalse(yield* assignments.hasOccupiedSlot);
+      const { runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
+      assert.deepEqual(
+        runs.map(({ status }) => status),
+        ["interrupted"],
+      );
+      assert.equal(
+        (yield* runGit(["show", `${checkpoint.ref}:in-progress.txt`])).stdout,
+        "Keep the local work\n",
+      );
+      assert.equal(yield* fs.readFileString(file), "Keep the local work\n");
+    }).pipe(TestClock.withLive),
+  );
+});
+
+it.layer(layerAgentTeamManagement)("agent provider routing", (it) => {
   it.effect("routes a queued assignment to the compatible provider with the most quota", () =>
     Effect.gen(function* () {
       const teams = yield* AgentTeamManager.AgentTeamManager;

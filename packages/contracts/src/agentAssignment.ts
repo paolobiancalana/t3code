@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 
 import { AgentTeamId, TeamAgentId } from "./agentProfile.ts";
 import {
+  CheckpointRef,
   IsoDateTime,
   MessageId,
   PositiveInt,
@@ -32,12 +33,22 @@ export const RequestAgentAssignmentSuspension = Schema.Struct({
 });
 export type RequestAgentAssignmentSuspension = typeof RequestAgentAssignmentSuspension.Type;
 
+export const AgentSuspensionCheckpoint = Schema.Struct({
+  ref: CheckpointRef,
+  worktreePath: TrimmedNonEmptyString,
+  capturedAt: IsoDateTime,
+});
+export type AgentSuspensionCheckpoint = typeof AgentSuspensionCheckpoint.Type;
+
 export const AgentAssignmentSuspension = Schema.Struct({
   ...RequestAgentAssignmentSuspension.fields,
   requestedAt: IsoDateTime,
   checkpointDeadlineAt: IsoDateTime,
   withdrawnAt: Schema.NullOr(IsoDateTime),
   withdrawnBy: Schema.NullOr(TrimmedNonEmptyString),
+  stopRequestedAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  checkpoint: Schema.optionalKey(Schema.NullOr(AgentSuspensionCheckpoint)),
+  blockReason: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
 });
 export type AgentAssignmentSuspension = typeof AgentAssignmentSuspension.Type;
 

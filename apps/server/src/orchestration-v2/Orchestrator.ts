@@ -536,6 +536,10 @@ type DispatchCommand =
   | RunInterruptCommand;
 
 const assignmentWorkspaceCommandPrefix = "agent-assignment-workspace:";
+const AssignmentCheckpointSteer = Context.Reference<RunId | undefined>(
+  "t3/orchestration-v2/AssignmentCheckpointSteer",
+  { defaultValue: () => undefined },
+);
 const assignmentReleaseCommandPrefix = "agent-assignment-release:";
 const encodeAgentTaskInput = Schema.encodeEffect(Schema.fromJsonString(Schema.Json));
 const assignmentForWorkspaceCommand = (
@@ -596,6 +600,12 @@ export interface OrchestratorV2Shape {
   readonly launchAgentAssignment: (
     id: AgentAssignmentId,
   ) => Effect.Effect<RunId, OrchestratorV2Error>;
+  readonly requestAgentAssignmentCheckpoint: (input: {
+    readonly suspensionId: string;
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly modelSelection: ModelSelection;
+  }) => Effect.Effect<void, OrchestratorV2Error>;
   readonly detachReleasedAgentWorkspace: (
     id: AgentAssignmentId,
   ) => Effect.Effect<CommandId | null, OrchestratorV2Error>;
@@ -4568,9 +4578,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       const firstSteer = firstSteers.get(message.id);
       // Stop drops user steers. An unread launch result joins the held queue instead.
+      const checkpointSteer = message.id.startsWith(
+        AgentAssignments.ASSIGNMENT_CHECKPOINT_MESSAGE_PREFIX,
+      );
       if (
         item.type === "user_message" &&
-        (yield* projectionStore.hasRunInterruptRequest(threadId, run.id))
+        (checkpointSteer || (yield* projectionStore.hasRunInterruptRequest(threadId, run.id)))
       ) {
         const now = yield* DateTime.now;
         yield* writeSystemEvents([
@@ -4583,35 +4596,42 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             occurredAt: now,
             payload: { ...item, status: "cancelled" as const, completedAt: now, updatedAt: now },
           },
-          {
-            type: "turn-item.updated",
-            threadId,
-            runId: run.id,
-            ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
-            providerInstanceId: run.providerInstanceId,
-            occurredAt: now,
-            payload: {
-              id: idAllocator.derive.runSignalTurnItem({
-                runId: run.id,
-                signal: `unread-steer:${message.id}`,
-              }),
-              threadId,
-              runId: run.id,
-              nodeId: item.nodeId,
-              providerThreadId: item.providerThreadId ?? null,
-              providerTurnId: item.providerTurnId ?? null,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: item.ordinal,
-              type: "system_notice" as const,
-              status: "completed" as const,
-              title: "Steer delivery not confirmed",
-              message: `The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: "${message.text}"`,
-              startedAt: now,
-              completedAt: now,
-              updatedAt: now,
-            },
-          },
+          ...(checkpointSteer
+            ? []
+            : [
+                {
+                  type: "turn-item.updated" as const,
+                  threadId,
+                  runId: run.id,
+                  ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+                  providerInstanceId: run.providerInstanceId,
+                  occurredAt: now,
+                  payload: {
+                    id: idAllocator.derive.runSignalTurnItem({
+                      runId: run.id,
+                      signal: `unread-steer:${message.id}`,
+                    }),
+                    threadId,
+                    runId: run.id,
+                    nodeId: item.nodeId,
+                    providerThreadId: item.providerThreadId ?? null,
+                    providerTurnId: item.providerTurnId ?? null,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: item.ordinal,
+                    type: "system_notice" as const,
+                    status: "completed" as const,
+                    title: "Steer delivery not confirmed",
+                    message: `The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: "${message.text}"`,
+                    startedAt: now,
+                    completedAt: now,
+                    updatedAt: now,
+                  },
+                } satisfies Omit<
+                  Extract<OrchestrationV2DomainEvent, { readonly type: "turn-item.updated" }>,
+                  "id"
+                >,
+              ]),
         ]);
         continue;
       }
@@ -8167,7 +8187,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Target run ${input.targetRunId} was not found.`,
       });
     }
-    if (assignmentIdForMessage(targetRun.userMessageId) !== undefined) {
+    const checkpointSteer = (yield* AssignmentCheckpointSteer) === targetRun.id;
+    if (assignmentIdForMessage(targetRun.userMessageId) !== undefined && !checkpointSteer) {
       return yield* new OrchestratorDispatchError({
         commandId: input.command.commandId,
         commandType: input.command.type,
@@ -8418,6 +8439,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         forceRestart: input.forceRestart || selectionMustApplyNow || attachmentsNeedRestart,
       }),
     );
+
+    if (checkpointSteer && steeringPolicy !== "active_steering") {
+      return yield* new OrchestratorDispatchError({
+        commandId: input.command.commandId,
+        commandType: input.command.type,
+        cause: "The active provider cannot receive a checkpoint request in place.",
+      });
+    }
 
     if (steeringPolicy === "active_steering") {
       yield* refuseAboveDispatchModeLimit(
@@ -9036,6 +9065,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   ) {
     yield* ensureWithinTurnInputLimit(command, command.text);
+    if (
+      yield* agentAssignments.hasSuspensionBarrier(command.threadId).pipe(mapDispatchError(command))
+    ) {
+      return yield* new OrchestratorCommandRejectedError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Resume the suspended assignment through its manager before sending a new message.",
+      });
+    }
     const continuationSourceIds = [
       command.manualContinuationOfRunId,
       command.restartContinuationOfRunId,
@@ -9092,6 +9130,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         source !== undefined && (yield* stopReachedRun(command, command.threadId, source.id));
       if (
         source === undefined ||
+        command.messageId.startsWith(AgentAssignments.ASSIGNMENT_CHECKPOINT_MESSAGE_PREFIX) ||
         command.dispatchMode.type !== "queue_after_active" ||
         !projection.messages.some(
           (message) => message.id === command.messageId && message.runId === source.id,
@@ -9935,6 +9974,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
 
     let steerWhenReadyRunId: RunId | undefined;
+    const checkpointTarget = yield* AssignmentCheckpointSteer;
+    if (
+      checkpointTarget !== undefined &&
+      (dispatchMode.type !== "steer_active" ||
+        dispatchMode.targetRunId !== checkpointTarget ||
+        !projection.runs.some(
+          (run) =>
+            run.id === checkpointTarget &&
+            run.status === "running" &&
+            projection.providerTurns.some(
+              (turn) => turn.runAttemptId === run.activeAttemptId && turn.status === "running",
+            ),
+        ))
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "The assignment is no longer available for an in-place checkpoint request.",
+      });
+    }
     if (dispatchMode.type === "steer_active") {
       const targetRunId = dispatchMode.targetRunId;
       const target = projection.runs.find((run) => run.id === targetRunId);
@@ -15259,6 +15318,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandType: command.type,
         cause: `Run ${command.runId} was not asked for a result.`,
       });
+    }
+    const assignmentId = assignmentIdForMessage(run.userMessageId);
+    if (assignmentId !== undefined) {
+      const assignment = yield* agentAssignments
+        .getAssignment(assignmentId)
+        .pipe(mapDispatchError(command));
+      const suspension = yield* agentAssignments
+        .getPendingSuspension(assignmentId)
+        .pipe(mapDispatchError(command));
+      if (
+        Option.isNone(assignment) ||
+        assignment.value.runId !== run.id ||
+        Option.exists(suspension, (request) => request.checkpoint != null)
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "This assignment attempt no longer accepts a result.",
+        });
+      }
     }
     // The service picks the active run, but the run can end before this command is its turn. A
     // turn that completed without its result still owes it, and a later turn may give it.
@@ -20754,7 +20833,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.commandId.startsWith(assignmentWorkspaceCommandPrefix) ||
       command.commandId.startsWith(assignmentReleaseCommandPrefix) ||
       (command.type === "message.dispatch" &&
-        command.messageId.startsWith(AGENT_ASSIGNMENT_MESSAGE_PREFIX)) ||
+        (command.messageId.startsWith(AGENT_ASSIGNMENT_MESSAGE_PREFIX) ||
+          (command.messageId.startsWith(AgentAssignments.ASSIGNMENT_CHECKPOINT_MESSAGE_PREFIX) &&
+            command.steerFollowUpOfRunId === undefined))) ||
       (command.type === "thread.metadata.update" &&
         command.continuation?.messageId.startsWith(AGENT_ASSIGNMENT_MESSAGE_PREFIX)) ||
       (command.type === "thread.create" &&
@@ -20917,6 +20998,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
     (effect, id) => assignmentLaunches.withLock(id, effect),
   );
+
+  const requestAgentAssignmentCheckpoint: OrchestratorV2Shape["requestAgentAssignmentCheckpoint"] =
+    Effect.fn("Orchestrator.requestAgentAssignmentCheckpoint")(function* (input) {
+      const id = `${AgentAssignments.ASSIGNMENT_CHECKPOINT_MESSAGE_PREFIX}${input.suspensionId}`;
+      yield* messageIntake.withLock(
+        input.threadId,
+        threadDispatch.withLock(
+          input.threadId,
+          dispatchWithReceiptEffect({
+            type: "message.dispatch",
+            commandId: CommandId.make(id),
+            messageId: MessageId.make(id),
+            threadId: input.threadId,
+            modelSelection: input.modelSelection,
+            text: `A pause is pending. Return the requested final result if it is ready. Otherwise stop starting new work, begin your answer with ${AgentAssignments.ASSIGNMENT_CHECKPOINT_HANDOFF}, and leave a brief handoff with changes, evidence and the next step. Leave local changes in place.`,
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            dispatchMode: { type: "steer_active", targetRunId: input.runId },
+          }).pipe(Effect.provideService(AssignmentCheckpointSteer, input.runId)),
+        ),
+      );
+    });
 
   const detachReleasedAgentWorkspace = Effect.fn("Orchestrator.detachReleasedAgentWorkspace")(
     function* (id: AgentAssignmentId) {
@@ -21812,6 +21916,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }),
     dispatch: dispatchWithReceipt,
     launchAgentAssignment,
+    requestAgentAssignmentCheckpoint,
     detachReleasedAgentWorkspace,
     autoArmLimitRecovery: Effect.fn("OrchestratorV2.autoArmLimitRecovery")(function (input) {
       return threadDispatch.withLock(
