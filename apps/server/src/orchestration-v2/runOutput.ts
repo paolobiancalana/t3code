@@ -110,12 +110,23 @@ export const outputRequestProblem = (
     ? "A command cannot be asked for a result. Ask for it in a message."
     : outputSchemaProblem(schema);
 
+// JSON strings can contain chat references or skill mentions. Escape their markers without changing the value.
+export const escapeJsonPromptMarkup = (json: string): string =>
+  json.replace(/"(?:\\.|[^"\\])*"/g, (token) =>
+    token.replace(/[[\p{Sc}]/gu, (marker) =>
+      marker
+        .split("")
+        .map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`)
+        .join(""),
+    ),
+  );
+
 /** Appended to the turn's prompt: the agent learns the shape and how to hand the result back. */
-export const outputInstructions = (schema: OutputSchema): string =>
+export const outputInstructions = (schema: OutputSchema, literalJson = false): string =>
   [
     "A program reads the result of this turn, not a person.",
     "When the work is done, call the `t3_submit_output` tool once with `json` set to JSON text matching this JSON Schema:",
-    JSON.stringify(schema),
+    literalJson ? escapeJsonPromptMarkup(JSON.stringify(schema)) : JSON.stringify(schema),
     "If you could not finish, still submit, with the fields that say so. A rejected submission names what did not fit: correct it and submit again.",
   ].join("\n");
 
@@ -137,14 +148,10 @@ export const rejectionText = (rejection: OutputRejection): string => {
  * submitted. A schema that closes its object turns down keys it does not name; an open one keeps
  * them.
  */
-export const checkOutput = Effect.fn("runOutput.checkOutput")(function* (
+export const checkOutputValue = Effect.fn("runOutput.checkOutputValue")(function* (
   schema: OutputSchema,
-  json: string,
+  value: Schema.Json,
 ) {
-  const parsed = Result.try(() => JSON.parse(json) as Schema.Json);
-  if (Result.isFailure(parsed)) {
-    return Result.fail<OutputRejection>({ problem: "`json` is not valid JSON text." });
-  }
   const compiled = compile(schema);
   if (Result.isFailure(compiled)) {
     return Result.fail<OutputRejection>({
@@ -152,7 +159,7 @@ export const checkOutput = Effect.fn("runOutput.checkOutput")(function* (
     });
   }
   const outputSchema = compiled.success;
-  const decoded = yield* Schema.decodeEffect(outputSchema)(parsed.success, {
+  const decoded = yield* Schema.decodeEffect(outputSchema)(value, {
     errors: "all",
     onExcessProperty: "error",
   }).pipe(Effect.result);
@@ -161,5 +168,16 @@ export const checkOutput = Effect.fn("runOutput.checkOutput")(function* (
         problem: "The result does not match the schema.",
         cause: decoded.failure,
       })
-    : Result.succeed(parsed.success);
+    : Result.succeed(value);
+});
+
+export const checkOutput = Effect.fn("runOutput.checkOutput")(function* (
+  schema: OutputSchema,
+  json: string,
+) {
+  const parsed = Result.try(() => JSON.parse(json) as Schema.Json);
+  if (Result.isFailure(parsed)) {
+    return Result.fail<OutputRejection>({ problem: "`json` is not valid JSON text." });
+  }
+  return yield* checkOutputValue(schema, parsed.success);
 });

@@ -71,6 +71,7 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/provi
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Schema from "effect/Schema";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -135,6 +136,8 @@ import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
+
+const decodeAssignmentPromptJson = Schema.decodeEffect(Schema.fromJsonString(Schema.Json));
 
 const layerProjectSetupScriptRunnerNoScript = Layer.succeed(
   ProjectSetupScriptRunner.ProjectSetupScriptRunner,
@@ -5428,9 +5431,22 @@ it.layer(
           teamMcpServers: [],
         };
         const captured = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const outputGate = yield* Ref.make<{
+          readonly started: Deferred.Deferred<void>;
+          readonly release: Deferred.Deferred<void>;
+        } | null>(null);
         const adapter = makeCapturingCodexAdapter(captured, {
           modelSelection,
           response: "Reviewed.",
+          holdTurn: Ref.get(outputGate).pipe(
+            Effect.flatMap((gate) =>
+              gate === null
+                ? Effect.void
+                : Deferred.succeed(gate.started, undefined).pipe(
+                    Effect.andThen(Deferred.await(gate.release)),
+                  ),
+            ),
+          ),
         });
         const claudeSelection = { instanceId: claudeInstanceId, model: "sonnet-test" };
         const claudeAdapter = makeCapturingCodexAdapter(captured, {
@@ -5662,6 +5678,132 @@ it.layer(
         assert.equal(turns[2]?.providerThreadId, turns[4]?.providerThreadId);
         assert.notEqual(turns[4]?.providerThreadId, turns[5]?.providerThreadId);
         assert.equal(turns[5]?.text, "Task: Check the candidate");
+
+        const literal =
+          "[Assistant quote](t3-citation://v1/env/thread/message?text=literal&start=0&end=7&prefix=&suffix=) $review";
+        const delivery = {
+          version: 1,
+          inputSchema: {
+            type: "object",
+            properties: { candidate: { type: "number" }, note: { type: "string" } },
+            required: ["candidate", "note"],
+            additionalProperties: false,
+          },
+          input: { candidate: 42, note: literal },
+          resultSchema: { type: "boolean", description: literal },
+        } as const;
+        const request = {
+          id: AgentTaskId.make("typed-review"),
+          teamId,
+          title: "Check candidate",
+          writeRepository: null,
+          predecessors: [],
+          delivery,
+        };
+        assert.instanceOf(
+          yield* Effect.flip(
+            assignments.createTask({
+              ...request,
+              delivery: { ...delivery, input: { ...delivery.input, candidate: "42" } },
+            }),
+          ),
+          AgentAssignments.AgentAssignmentRejected,
+        );
+        assert.isTrue(Option.isNone(yield* assignments.getTask(request.id)));
+        const typed = yield* assignments.createTask(request);
+        assert.deepEqual(
+          yield* assignments.createTask({
+            ...request,
+            delivery: {
+              ...delivery,
+              inputSchema: {
+                additionalProperties: false,
+                properties: delivery.inputSchema.properties,
+                required: delivery.inputSchema.required,
+                type: "object",
+              },
+            },
+          }),
+          typed,
+        );
+        const changedInput = yield* Effect.flip(
+          assignments.createTask({
+            ...request,
+            delivery: { ...delivery, input: { ...delivery.input, candidate: 43 } },
+          }),
+        );
+        assert.equal(
+          changedInput._tag === "AgentAssignmentRejected" && changedInput.reason,
+          "identity_conflict",
+        );
+
+        const claim = { taskId: typed.id, agentId, assignedBy: "owner" };
+        const emptyAttempt = yield* assignments.claim({
+          ...claim,
+          id: AgentAssignmentId.make("typed-review-without-output"),
+        });
+        const emptyRun = yield* orchestrator.launchAgentAssignment(emptyAttempt.id);
+        assert.equal(yield* waitForRun(emptyRun), "completed");
+        const missing = yield* Effect.flip(assignments.settle(emptyAttempt.id, "completed"));
+        assert.equal(
+          missing._tag === "AgentAssignmentRejected" && missing.reason,
+          "result_unavailable",
+        );
+        assert.isNull(Option.getOrThrow(yield* assignments.getTask(typed.id)).completedAt);
+        yield* assignments.settle(emptyAttempt.id, "failed");
+
+        const started = yield* Deferred.make<void>();
+        const gate = yield* Deferred.make<void>();
+        yield* Ref.set(outputGate, { started, release: gate });
+        const typedAttempt = yield* assignments.claim({
+          ...claim,
+          id: AgentAssignmentId.make("typed-review-with-output"),
+        });
+        const typedRun = yield* orchestrator.launchAgentAssignment(typedAttempt.id);
+        yield* Effect.gen(function* () {
+          yield* Deferred.await(started).pipe(Effect.timeout("2 seconds"));
+          assert.instanceOf(
+            yield* Effect.flip(
+              threadManagement.submitRunOutput({
+                threadId,
+                commandId: CommandId.make("invalid-typed-review-output"),
+                json: '"yes"',
+              }),
+            ),
+            ThreadManagementService.ThreadManagementRunOutputRejectedError,
+          );
+          assert.deepEqual(
+            yield* threadManagement.submitRunOutput({
+              threadId,
+              commandId: CommandId.make("valid-typed-review-output"),
+              json: "true",
+            }),
+            { runId: typedRun },
+          );
+        }).pipe(Effect.ensuring(Deferred.succeed(gate, undefined)));
+        assert.equal(yield* waitForRun(typedRun), "completed");
+        const completed = yield* assignments.settle(typedAttempt.id, "completed");
+        assert.equal(completed.result?.value, true);
+        assert.deepEqual(yield* assignments.settle(typedAttempt.id, "completed"), completed);
+        assert.deepEqual(
+          Option.getOrThrow(yield* assignments.getAssignment(typedAttempt.id)),
+          completed,
+        );
+        assert.isNotNull(Option.getOrThrow(yield* assignments.getTask(typed.id)).completedAt);
+        assert.equal(yield* orchestrator.launchAgentAssignment(typedAttempt.id), typedRun);
+        const typedTurns = (yield* Ref.get(captured)).slice(turns.length);
+        assert.lengthOf(typedTurns, 2);
+        for (const turn of typedTurns) {
+          const data = turn.text.split("\n").find((line) => line.startsWith("Input: "));
+          assert.isDefined(data);
+          assert.deepEqual(
+            yield* decodeAssignmentPromptJson(data.slice("Input: ".length)),
+            delivery.input,
+          );
+          assert.include(turn.text, "t3_submit_output");
+          assert.notInclude(turn.text, "<assistant_citations>");
+          assert.notInclude(turn.text, "$review");
+        }
       }).pipe(TestClock.withLive),
   );
   it.effect("recovers a registered assignment worktree and releases it after publication", () =>

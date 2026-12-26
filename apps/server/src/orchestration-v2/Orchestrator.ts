@@ -142,7 +142,7 @@ import {
   extendQueuedApproval,
   type PullRequestWatchWake,
 } from "./pullRequestWatch.ts";
-import { outputRequestProblem } from "./runOutput.ts";
+import { escapeJsonPromptMarkup, outputRequestProblem } from "./runOutput.ts";
 import { BACKGROUND_WORK_REFUSALS, userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import { ServerActivation, withoutParentSpan } from "../serverActivation.ts";
@@ -537,6 +537,7 @@ type DispatchCommand =
 
 const assignmentWorkspaceCommandPrefix = "agent-assignment-workspace:";
 const assignmentReleaseCommandPrefix = "agent-assignment-release:";
+const encodeAgentTaskInput = Schema.encodeEffect(Schema.fromJsonString(Schema.Json));
 const assignmentForWorkspaceCommand = (
   command: DispatchCommand,
   prefix = assignmentWorkspaceCommandPrefix,
@@ -8165,6 +8166,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Target run ${input.targetRunId} was not found.`,
       });
     }
+    if (assignmentIdForMessage(targetRun.userMessageId) !== undefined) {
+      return yield* new OrchestratorDispatchError({
+        commandId: input.command.commandId,
+        commandType: input.command.type,
+        cause: "An active agent assignment can only be stopped through this thread.",
+      });
+    }
     yield* ensureSteeringMessage(input.command, input);
     // An explicit restart already gives up the turn, so only steering holds commands back.
     if (!input.forceRestart && isSlashCommand(input)) {
@@ -14773,6 +14781,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       queuedRun.activeAttemptId === null
         ? undefined
         : projection.attempts.find((candidate) => candidate.id === queuedRun.activeAttemptId);
+    if (assignmentIdForMessage(queuedRun.userMessageId) !== undefined) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "An agent assignment cannot be sent as a steer.",
+      });
+    }
     const queuedMessage = projection.messages.find(
       (candidate) => candidate.id === queuedRun.userMessageId,
     );
@@ -15300,6 +15315,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         commandType: command.type,
         cause: `Run ${command.runId} is not queued.`,
+      });
+    }
+    if (assignmentIdForMessage(queuedRun.userMessageId) !== undefined) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "An agent assignment's input cannot be edited.",
       });
     }
     const projection = yield* loadProjectionForCommand(command, ["messages", "turnItems"], {
@@ -20838,7 +20860,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         threadDispatch.withLock(
           threadId,
           Effect.gen(function* () {
-            if (workspace !== null && preparation.threadWorkspace !== workspace.worktreePath) {
+            const current = yield* agentAssignments
+              .getWorkspacePreparation(id)
+              .pipe(Effect.mapError(dispatchError));
+            if (workspace !== null && current.threadWorkspace !== workspace.worktreePath) {
               yield* dispatchWithReceiptEffect({
                 type: "thread.workspace.move",
                 commandId: CommandId.make(`${assignmentWorkspaceCommandPrefix}${id}`),
@@ -20849,7 +20874,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 expectedWorktreePath: workspace.previousPath,
               });
             }
-            const { assignment, instruction } = yield* agentAssignments
+            const { assignment, instruction, delivery } = yield* agentAssignments
               .getLaunch(id)
               .pipe(Effect.mapError(dispatchError));
             const revision = yield* agentRegistry
@@ -20857,12 +20882,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               .pipe(Effect.mapError(dispatchError));
             if (Option.isNone(revision))
               return yield* dispatchError("The assigned profile is unavailable.");
+            const taskInput =
+              delivery === null
+                ? ""
+                : yield* encodeAgentTaskInput(delivery.input).pipe(Effect.mapError(dispatchError));
             yield* dispatchWithReceiptEffect({
               type: "message.dispatch",
               commandId,
               threadId,
               messageId: assignment.messageId,
-              text: `Task: ${instruction}`,
+              text:
+                delivery === null
+                  ? `Task: ${instruction}`
+                  : `Task: ${instruction}\nInput: ${escapeJsonPromptMarkup(taskInput)}`,
+              ...(delivery === null ? {} : { outputSchema: delivery.resultSchema }),
               attachments: [],
               modelSelection: revision.value.profile.modelSelection,
               freshContext: true,

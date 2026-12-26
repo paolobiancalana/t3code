@@ -4,6 +4,7 @@ import {
   AgentAssignmentId,
   type AgentAssignmentOutcome,
   AgentTask,
+  AgentTaskDelivery,
   AgentTaskId,
   ClaimAgentAssignment,
   CreateAgentTask,
@@ -15,16 +16,26 @@ import {
   TrimmedNonEmptyString,
   type RunId,
 } from "@t3tools/contracts/baseSchemas";
-import { ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES } from "@t3tools/contracts/orchestrationV2";
+import {
+  ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES,
+  OrchestrationV2RunOutput,
+} from "@t3tools/contracts/orchestrationV2";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
+
+import {
+  checkOutputValue,
+  escapeJsonPromptMarkup,
+  outputRequestProblem,
+} from "../orchestration-v2/runOutput.ts";
 
 const rejections = {
   identity_conflict: "This identifier already belongs to a different request.",
@@ -40,7 +51,8 @@ const rejections = {
   resource_conflict: "The assignment cannot be linked to these resources.",
   workspace_changed: "The thread is no longer in the workspace reserved for this assignment.",
   workspace_in_use: "The assignment workspace is still in use.",
-  result_unavailable: "A completed assignment must have a run and any required worktree.",
+  invalid_delivery: "The assignment input or result schema is invalid or too large.",
+  result_unavailable: "A completed assignment must have a completed run and any required result.",
 } as const;
 
 export class AgentAssignmentRejected extends Schema.TaggedError<AgentAssignmentRejected>()(
@@ -58,6 +70,12 @@ export class AgentAssignmentStorageError extends Schema.TaggedError<AgentAssignm
 ) {}
 
 type AssignmentError = AgentAssignmentRejected | AgentAssignmentStorageError;
+
+const DELIVERY_MAX_BYTES = 16_384;
+const deliveryJson = Schema.fromJsonString(AgentTaskDelivery);
+const resultJson = Schema.fromJsonString(OrchestrationV2RunOutput);
+const equivalentDeliveries = Schema.toEquivalence(Schema.NullOr(AgentTaskDelivery));
+
 export const WorkspacePlan = Schema.Struct({
   worktreePath: TrimmedNonEmptyString,
   previousPath: AgentAssignment.fields.worktreePath,
@@ -88,6 +106,7 @@ interface AgentAssignmentLaunch {
   readonly assignment: AgentAssignment;
   readonly projectId: ProjectId;
   readonly instruction: string;
+  readonly delivery: AgentTaskDelivery | null;
   readonly writeRepository: string | null;
   readonly threadWorkspace: string | null;
   readonly workspacePlan: WorkspacePlan | null;
@@ -146,11 +165,14 @@ const make = Effect.gen(function* () {
     thread_id AS "threadId", ${AGENT_ASSIGNMENT_MESSAGE_PREFIX} || id AS "messageId",
     profile_revision AS "profileRevision", attempt,
     worktree_path AS "worktreePath", run_id AS "runId", claimed_at AS "claimedAt",
-    outcome, settled_at AS "settledAt"
+    outcome, settled_at AS "settledAt", result_json AS result
   `;
   const findAssignment = SqlSchema.findOneOption({
     Request: AgentAssignmentId,
-    Result: AgentAssignment,
+    Result: Schema.Struct({
+      ...AgentAssignment.fields,
+      result: Schema.NullOr(resultJson),
+    }),
     execute: (id) => sql`SELECT ${assignmentColumns} FROM agent_assignments WHERE id = ${id}`,
   });
   const findTask = SqlSchema.findOneOption({
@@ -158,10 +180,11 @@ const make = Effect.gen(function* () {
     Result: Schema.Struct({
       ...AgentTask.fields,
       predecessors: Schema.fromJsonString(CreateAgentTask.fields.predecessors),
+      delivery: Schema.NullOr(deliveryJson),
     }),
     execute: (id) => sql`
       SELECT id, team_id AS "teamId", title, write_repository AS "writeRepository",
-        created_at AS "createdAt", completed_at AS "completedAt", (
+        created_at AS "createdAt", completed_at AS "completedAt", delivery_json AS delivery, (
           SELECT json_group_array(predecessor_id ORDER BY predecessor_id)
           FROM agent_task_predecessors WHERE task_id = ${id}
         ) AS predecessors
@@ -203,12 +226,14 @@ const make = Effect.gen(function* () {
       projectId: ProjectId,
       teamId: AgentTeamId,
       title: TrimmedNonEmptyString,
+      delivery: Schema.NullOr(deliveryJson),
       writeRepository: CreateAgentTask.fields.writeRepository,
       worktreePath: AgentAssignment.fields.worktreePath,
     }),
     execute: ({ agentId, taskId }) => sql`
       SELECT thread.thread_id AS "threadId", agent.current_revision AS "profileRevision",
         project.project_id AS "projectId", task.team_id AS "teamId", task.title,
+        task.delivery_json AS delivery,
         task.write_repository AS "writeRepository",
         json_extract(thread.payload_json, '$.worktreePath') AS "worktreePath"
       FROM agent_tasks AS task
@@ -221,6 +246,15 @@ const make = Effect.gen(function* () {
         AND thread.project_id = team.project_id AND thread.archived_at IS NULL AND thread.deleted_at IS NULL
         AND json_extract(thread.payload_json, '$.lineage.relationshipToParent') IS NULL
         AND json_extract(thread.payload_json, '$.delegatedFrom') IS NULL
+    `,
+  });
+  const findCompletedRun = SqlSchema.findOneOption({
+    Request: Schema.Struct({ threadId: ThreadId, runId: AgentAssignment.fields.runId }),
+    Result: Schema.Struct({ result: Schema.NullOr(resultJson) }),
+    execute: ({ threadId, runId }) => sql`
+      SELECT json_extract(payload_json, '$.output') AS result
+      FROM orchestration_v2_projection_runs
+      WHERE thread_id = ${threadId} AND run_id = ${runId} AND status = 'completed'
     `,
   });
   const requireAssignment = Effect.fn("AgentAssignments.requireAssignment")(function* (
@@ -269,6 +303,7 @@ const make = Effect.gen(function* () {
   const createTask = Effect.fn("AgentAssignments.createTask")(
     function* (input: CreateAgentTask) {
       const predecessors = new Set(input.predecessors);
+      const delivery = input.delivery ?? null;
       const existing = yield* findTask(input.id);
       if (Option.isSome(existing)) {
         const task = existing.value;
@@ -276,6 +311,7 @@ const make = Effect.gen(function* () {
           task.teamId !== input.teamId ||
           task.title !== input.title ||
           task.writeRepository !== input.writeRepository ||
+          !equivalentDeliveries(task.delivery, delivery) ||
           task.predecessors.length !== predecessors.size ||
           !task.predecessors.every((id) => predecessors.has(id))
         ) {
@@ -284,10 +320,24 @@ const make = Effect.gen(function* () {
         return task;
       }
 
+      let encodedDelivery: string | null = null;
+      if (delivery !== null) {
+        const encoded = yield* Schema.encodeEffect(deliveryJson)(delivery).pipe(Effect.result);
+        if (
+          encoded._tag === "Failure" ||
+          new TextEncoder().encode(input.title + escapeJsonPromptMarkup(encoded.success))
+            .byteLength > DELIVERY_MAX_BYTES ||
+          outputRequestProblem(delivery.resultSchema, { text: `Task: ${input.title}` }) !== null ||
+          Result.isFailure(yield* checkOutputValue(delivery.inputSchema, delivery.input))
+        )
+          return yield* new AgentAssignmentRejected({ reason: "invalid_delivery" });
+        encodedDelivery = encoded.success;
+      }
+
       const createdAt = DateTime.formatIso(yield* DateTime.now);
       const inserted = yield* sql`
-        INSERT INTO agent_tasks (id, team_id, title, write_repository, created_at)
-        SELECT ${input.id}, team.id, ${input.title}, ${input.writeRepository}, ${createdAt}
+        INSERT INTO agent_tasks (id, team_id, title, write_repository, created_at, delivery_json)
+        SELECT ${input.id}, team.id, ${input.title}, ${input.writeRepository}, ${createdAt}, ${encodedDelivery}
         FROM agent_teams AS team
         JOIN projection_projects AS project ON project.project_id = team.project_id
         WHERE team.id = ${input.teamId} AND project.archived_at IS NULL AND project.deleted_at IS NULL
@@ -405,13 +455,14 @@ const make = Effect.gen(function* () {
     if (Option.isNone(eligible) || eligible.value.threadId !== assignment.threadId) {
       return yield* new AgentAssignmentRejected({ reason: "agent_unavailable" });
     }
-    const { projectId, teamId, title, writeRepository, worktreePath } = eligible.value;
+    const { projectId, teamId, title, delivery, writeRepository, worktreePath } = eligible.value;
     yield* requireRegisteredRepository(teamId, writeRepository);
     const plan = yield* findWorkspace(id);
     return {
       assignment,
       projectId,
       instruction: title,
+      delivery,
       writeRepository,
       threadWorkspace: worktreePath,
       workspacePlan: Option.getOrUndefined(plan)?.plan ?? null,
@@ -530,23 +581,37 @@ const make = Effect.gen(function* () {
       }
       yield* requireIdleThread(assignment.threadId);
       const settledAt = DateTime.formatIso(yield* DateTime.now);
+      let result: AgentAssignment["result"] = null;
       if (outcome === "completed") {
+        const task = yield* findTask(assignment.taskId);
+        const run = yield* findCompletedRun(assignment);
+        if (Option.isNone(task) || Option.isNone(run))
+          return yield* new AgentAssignmentRejected({ reason: "result_unavailable" });
+        result = run.value.result;
+        if (
+          task.value.delivery !== null &&
+          (result === null ||
+            Result.isFailure(
+              yield* checkOutputValue(task.value.delivery.resultSchema, result.value),
+            ))
+        )
+          return yield* new AgentAssignmentRejected({ reason: "result_unavailable" });
         const rows = yield* sql`
           UPDATE agent_tasks SET completed_at = ${settledAt}
-          WHERE id = ${assignment.taskId} AND completed_at IS NULL AND EXISTS (
-            SELECT 1 FROM orchestration_v2_projection_runs
-            WHERE run_id = ${assignment.runId} AND status = 'completed'
-          )
+          WHERE id = ${assignment.taskId} AND completed_at IS NULL
           RETURNING id
         `;
         if (rows.length === 0) {
           return yield* new AgentAssignmentRejected({ reason: "result_unavailable" });
         }
       }
+      const encodedResult = result === null ? null : yield* Schema.encodeEffect(resultJson)(result);
       yield* sql`
-        UPDATE agent_assignments SET outcome = ${outcome}, settled_at = ${settledAt} WHERE id = ${id}
+        UPDATE agent_assignments
+        SET outcome = ${outcome}, settled_at = ${settledAt}, result_json = ${encodedResult}
+        WHERE id = ${id}
       `;
-      return { ...assignment, outcome, settledAt };
+      return { ...assignment, outcome, settledAt, result };
     },
     sql.withTransaction,
     Effect.mapError(assignmentError),

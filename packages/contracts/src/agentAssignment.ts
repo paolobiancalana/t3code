@@ -9,6 +9,7 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
+import { OrchestrationV2RunOutput } from "./orchestrationV2.ts";
 
 export const AgentTaskId = TrimmedNonEmptyString.pipe(Schema.brand("AgentTaskId"));
 export type AgentTaskId = typeof AgentTaskId.Type;
@@ -26,17 +27,29 @@ export function assignmentIdForMessage(messageId: MessageId): AgentAssignmentId 
     : undefined;
 }
 
+const JsonSchema = Schema.Record(Schema.String, Schema.Json);
+
+export const AgentTaskDelivery = Schema.Struct({
+  version: Schema.Literal(1),
+  inputSchema: JsonSchema,
+  input: Schema.Json,
+  resultSchema: JsonSchema,
+});
+export type AgentTaskDelivery = typeof AgentTaskDelivery.Type;
+
 export const CreateAgentTask = Schema.Struct({
   id: AgentTaskId,
   teamId: AgentTeamId,
   title: TrimmedNonEmptyString,
   writeRepository: Schema.NullOr(TrimmedNonEmptyString),
   predecessors: Schema.Array(AgentTaskId),
+  delivery: Schema.optional(AgentTaskDelivery),
 });
 export type CreateAgentTask = typeof CreateAgentTask.Type;
 
 export const AgentTask = Schema.Struct({
   ...CreateAgentTask.fields,
+  delivery: Schema.NullOr(AgentTaskDelivery),
   completedAt: Schema.NullOr(IsoDateTime),
   createdAt: IsoDateTime,
 });
@@ -64,5 +77,6 @@ export const AgentAssignment = Schema.Struct({
   claimedAt: IsoDateTime,
   outcome: Schema.NullOr(AgentAssignmentOutcome),
   settledAt: Schema.NullOr(IsoDateTime),
+  result: Schema.NullOr(OrchestrationV2RunOutput),
 });
 export type AgentAssignment = typeof AgentAssignment.Type;
