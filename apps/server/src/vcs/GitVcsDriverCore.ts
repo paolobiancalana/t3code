@@ -10989,27 +10989,37 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       return basePath;
     });
     const newRefName = input.newRefName;
+    const retainedLock = options?.retainedLockReason;
     // Read sparse patterns before the branch exists so a missing pattern file leaves nothing behind.
     // Older Git still creates worktrees normally, but cannot prove ownership for cancellation.
     const { rawWorktreePath, sparsePatterns, addHelp } = yield* Effect.all(
       {
         rawWorktreePath: resolveWorktreePath,
         sparsePatterns: readWorktreeSparsePatterns(input.cwd, input.refName),
-        addHelp: newRefName
-          ? executeGit(
-              "GitVcsDriver.createWorktree.capabilities",
-              input.cwd,
-              ["worktree", "add", "-h"],
-              { allowNonZeroExit: true },
-            )
-          : Effect.succeed(null),
+        addHelp:
+          newRefName || retainedLock !== undefined
+            ? executeGit(
+                "GitVcsDriver.createWorktree.capabilities",
+                input.cwd,
+                ["worktree", "add", "-h"],
+                { allowNonZeroExit: true },
+              )
+            : Effect.succeed(null),
       },
       { concurrency: "unbounded" },
     );
+    const supportsLockReason =
+      addHelp && `${addHelp.stdout}\n${addHelp.stderr}`.includes("--reason");
+    if (retainedLock !== undefined && !supportsLockReason) {
+      return yield* new GitCommandError({
+        operation: "GitVcsDriver.createWorktree",
+        command: "git worktree add",
+        cwd: input.cwd,
+        detail: "This Git version cannot record a worktree lock reason.",
+      });
+    }
     const lockReason =
-      addHelp && `${addHelp.stdout}\n${addHelp.stderr}`.includes("--reason")
-        ? `t3-create-${yield* random.uuidV4()}`
-        : undefined;
+      retainedLock ?? (supportsLockReason ? `t3-create-${yield* random.uuidV4()}` : undefined);
 
     const checkoutRef = newRefName ?? input.refName;
     const progress = options?.progress;
@@ -11079,6 +11089,29 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             suffix++
           ) {
             worktreePath = `${basePath}-${suffix}`;
+          }
+        }
+        if (retainedLock !== undefined) {
+          const occupied = yield* fileSystem.lstat(worktreePath).pipe(
+            Effect.as(true),
+            Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(false)),
+            Effect.mapError(
+              (cause) =>
+                new GitCommandError({
+                  operation: "GitVcsDriver.createWorktree",
+                  command: "git worktree add",
+                  cwd: input.cwd,
+                  detail: `Could not inspect the reserved worktree path: ${cause.message}`,
+                }),
+            ),
+          );
+          if (occupied) {
+            return yield* new GitCommandError({
+              operation: "GitVcsDriver.createWorktree",
+              command: "git worktree add",
+              cwd: input.cwd,
+              detail: "The reserved worktree path already exists.",
+            });
           }
         }
         const early = input.path == null ? earlyWorktrees.get(input.cwd) : undefined;
@@ -11154,9 +11187,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 // A worktree without its files is no use. removeWorktree refuses a locked worktree,
                 // so one that carries the lock reason is unlocked first.
                 Effect.onError(() =>
-                  (lockReason
-                    ? releaseWorktreeRegistration(input.cwd, resolveCommonDir, lockReason, true)
-                    : removeWorktree({ cwd: input.cwd, path: worktreePath, force: true })
+                  (retainedLock !== undefined
+                    ? Effect.void
+                    : lockReason
+                      ? releaseWorktreeRegistration(input.cwd, resolveCommonDir, lockReason, true)
+                      : removeWorktree({ cwd: input.cwd, path: worktreePath, force: true })
                   ).pipe(Effect.ignore),
                 ),
               );
@@ -11202,7 +11237,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         return { worktreePath, cloned };
       }).pipe(
         Effect.onError((cause) =>
-          newRefName && createdBranch && !claimed
+          newRefName && createdBranch && !claimed && retainedLock === undefined
             ? // A failed hook keeps its worktree, as Git does; only a cancel abandons it.
               (Cause.hasInterrupts(cause)
                 ? lockReason
@@ -11222,7 +11257,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             : Effect.void,
         ),
         Effect.onExit(() =>
-          lockReason
+          lockReason && retainedLock === undefined
             ? releaseWorktreeRegistration(input.cwd, resolveCommonDir, lockReason, false).pipe(
                 Effect.catch((cause) =>
                   Effect.logWarning("could not unlock a created worktree", { cause }),

@@ -57,13 +57,25 @@ export class AgentAssignmentStorageError extends Schema.TaggedError<AgentAssignm
 ) {}
 
 type AssignmentError = AgentAssignmentRejected | AgentAssignmentStorageError;
-type ResourceInput =
-  | { readonly worktreePath: typeof TrimmedNonEmptyString.Type }
-  | { readonly runId: RunId };
+export const WorkspacePlan = Schema.Struct({
+  worktreePath: TrimmedNonEmptyString,
+  previousPath: AgentAssignment.fields.worktreePath,
+  gitDirectory: TrimmedNonEmptyString,
+  branch: TrimmedNonEmptyString,
+  baseCommit: TrimmedNonEmptyString,
+  lockReason: TrimmedNonEmptyString,
+});
+export type WorkspacePlan = typeof WorkspacePlan.Type;
+const WorkspacePlanJson = Schema.fromJsonString(WorkspacePlan);
+const encodeWorkspacePlan = Schema.encodeEffect(WorkspacePlanJson);
+const equivalentWorkspacePlans = Schema.toEquivalence(WorkspacePlan);
 interface AgentAssignmentLaunch {
   readonly assignment: AgentAssignment;
   readonly projectId: ProjectId;
   readonly instruction: string;
+  readonly writeRepository: string | null;
+  readonly threadWorkspace: string | null;
+  readonly workspacePlan: WorkspacePlan | null;
 }
 
 export class AgentAssignments extends Context.Service<
@@ -80,9 +92,16 @@ export class AgentAssignments extends Context.Service<
     readonly getLaunch: (
       id: AgentAssignmentId,
     ) => Effect.Effect<AgentAssignmentLaunch, AssignmentError>;
-    readonly linkResource: (
+    readonly getWorkspacePreparation: (
       id: AgentAssignmentId,
-      resource: ResourceInput,
+    ) => Effect.Effect<AgentAssignmentLaunch, AssignmentError>;
+    readonly reserveWorkspace: (
+      id: AgentAssignmentId,
+      workspace: WorkspacePlan,
+    ) => Effect.Effect<WorkspacePlan, AssignmentError>;
+    readonly linkRun: (
+      id: AgentAssignmentId,
+      runId: RunId,
     ) => Effect.Effect<AgentAssignment, AssignmentError>;
     readonly settle: (
       id: AgentAssignmentId,
@@ -122,6 +141,14 @@ const make = Effect.gen(function* () {
           FROM agent_task_predecessors WHERE task_id = ${id}
         ) AS predecessors
       FROM agent_tasks WHERE id = ${id}
+    `,
+  });
+  const findWorkspace = SqlSchema.findOneOption({
+    Request: AgentAssignmentId,
+    Result: Schema.Struct({ plan: WorkspacePlanJson }),
+    execute: (id) => sql`
+      SELECT workspace_plan_json AS plan FROM agent_assignments
+      WHERE id = ${id} AND workspace_plan_json IS NOT NULL
     `,
   });
   const findEligibleThread = SqlSchema.findOneOption({
@@ -299,27 +326,19 @@ const make = Effect.gen(function* () {
     Effect.mapError(assignmentError),
   );
 
-  const linkResource = Effect.fn("AgentAssignments.linkResource")(
-    function* (id: AgentAssignmentId, resource: ResourceInput) {
+  const linkRun = Effect.fn("AgentAssignments.linkRun")(
+    function* (id: AgentAssignmentId, runId: RunId) {
       const assignment = yield* requireAssignment(id);
       if (assignment.settledAt !== null) {
         return yield* new AgentAssignmentRejected({ reason: "assignment_unavailable" });
       }
-      const rows =
-        "worktreePath" in resource
-          ? yield* sql`
-            UPDATE OR IGNORE agent_assignments SET worktree_path = ${resource.worktreePath}
-            WHERE id = ${id} AND write_repository IS NOT NULL
-              AND (worktree_path IS NULL OR worktree_path = ${resource.worktreePath})
-            RETURNING id
-          `
-          : yield* sql`
-            UPDATE OR IGNORE agent_assignments SET run_id = ${resource.runId}
-            WHERE id = ${id} AND (run_id IS NULL OR run_id = ${resource.runId})
+      const rows = yield* sql`
+            UPDATE OR IGNORE agent_assignments SET run_id = ${runId}
+            WHERE id = ${id} AND (run_id IS NULL OR run_id = ${runId})
               AND (worktree_path IS NOT NULL OR write_repository IS NULL)
               AND EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_runs
-                WHERE run_id = ${resource.runId} AND thread_id = ${assignment.threadId}
+                WHERE run_id = ${runId} AND thread_id = ${assignment.threadId}
                   AND json_extract(payload_json, '$.userMessageId') = ${assignment.messageId}
               )
             RETURNING id
@@ -333,25 +352,75 @@ const make = Effect.gen(function* () {
     Effect.mapError(assignmentError),
   );
 
+  const getActive = Effect.fn("AgentAssignments.getActive")(function* (id: AgentAssignmentId) {
+    const assignment = yield* requireAssignment(id);
+    if (assignment.settledAt !== null) {
+      return yield* new AgentAssignmentRejected({ reason: "assignment_unavailable" });
+    }
+    const eligible = yield* findEligibleThread(assignment);
+    if (Option.isNone(eligible) || eligible.value.threadId !== assignment.threadId) {
+      return yield* new AgentAssignmentRejected({ reason: "agent_unavailable" });
+    }
+    const { projectId, teamId, title, writeRepository, worktreePath } = eligible.value;
+    yield* requireRegisteredRepository(teamId, writeRepository);
+    const plan = yield* findWorkspace(id);
+    return {
+      assignment,
+      projectId,
+      instruction: title,
+      writeRepository,
+      threadWorkspace: worktreePath,
+      workspacePlan: Option.getOrUndefined(plan)?.plan ?? null,
+    } satisfies AgentAssignmentLaunch;
+  });
+
+  const getWorkspacePreparation = Effect.fn("AgentAssignments.getWorkspacePreparation")(
+    function* (id: AgentAssignmentId) {
+      const launch = yield* getActive(id);
+      yield* requireIdleThread(launch.assignment.threadId);
+      return launch;
+    },
+    NodeSqliteClient.readOnly,
+    Effect.mapError(assignmentError),
+  );
+
+  const reserveWorkspace = Effect.fn("AgentAssignments.reserveWorkspace")(
+    function* (id: AgentAssignmentId, workspace: WorkspacePlan) {
+      const launch = yield* getActive(id);
+      yield* requireIdleThread(launch.assignment.threadId);
+      if (launch.workspacePlan !== null) {
+        if (equivalentWorkspacePlans(launch.workspacePlan, workspace)) return launch.workspacePlan;
+        return yield* new AgentAssignmentRejected({ reason: "resource_conflict" });
+      }
+      if (launch.writeRepository === null || launch.threadWorkspace !== workspace.previousPath) {
+        return yield* new AgentAssignmentRejected({ reason: "workspace_changed" });
+      }
+      const plan = yield* encodeWorkspacePlan(workspace);
+      const reserved = yield* sql`
+        UPDATE OR IGNORE agent_assignments
+        SET worktree_path = ${workspace.worktreePath}, workspace_plan_json = ${plan}
+        WHERE id = ${id} AND run_id IS NULL AND worktree_path IS NULL
+        RETURNING id
+      `;
+      if (reserved.length === 0) {
+        return yield* new AgentAssignmentRejected({ reason: "resource_conflict" });
+      }
+      return workspace;
+    },
+    sql.withTransaction,
+    Effect.mapError(assignmentError),
+  );
+
   const getLaunch = Effect.fn("AgentAssignments.getLaunch")(
     function* (id: AgentAssignmentId) {
-      const assignment = yield* requireAssignment(id);
-      if (assignment.settledAt !== null) {
-        return yield* new AgentAssignmentRejected({ reason: "assignment_unavailable" });
-      }
-      const eligible = yield* findEligibleThread(assignment);
-      if (Option.isNone(eligible) || eligible.value.threadId !== assignment.threadId) {
-        return yield* new AgentAssignmentRejected({ reason: "agent_unavailable" });
-      }
-      const { projectId, teamId, title, writeRepository, worktreePath } = eligible.value;
+      const launch = yield* getActive(id);
       if (
-        worktreePath !== assignment.worktreePath ||
-        (writeRepository !== null && worktreePath === null)
+        launch.threadWorkspace !== launch.assignment.worktreePath ||
+        (launch.writeRepository !== null && launch.workspacePlan === null)
       ) {
         return yield* new AgentAssignmentRejected({ reason: "workspace_changed" });
       }
-      yield* requireRegisteredRepository(teamId, writeRepository);
-      return { assignment, projectId, instruction: title } satisfies AgentAssignmentLaunch;
+      return launch;
     },
     NodeSqliteClient.readOnly,
     Effect.mapError(assignmentError),
@@ -402,7 +471,9 @@ const make = Effect.gen(function* () {
       Effect.mapError(assignmentError),
     ),
     getLaunch,
-    linkResource,
+    getWorkspacePreparation,
+    reserveWorkspace,
+    linkRun,
     settle,
   });
 });

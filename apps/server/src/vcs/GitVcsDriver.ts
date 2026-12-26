@@ -213,6 +213,8 @@ export interface CreateWorktreeOptions {
    * of swapping it in later under index.lock.
    */
   readonly refreshIndexBeforeReturning?: boolean;
+  /** Keep an owner-supplied Git worktree lock through a durable caller's lifetime. */
+  readonly retainedLockReason?: string;
 }
 
 export interface GitCommitProgress {

@@ -1,9 +1,10 @@
 import {
   AGENT_ASSIGNMENT_MESSAGE_PREFIX,
+  AgentAssignmentId,
   assignmentIdForMessage,
-  type AgentAssignmentId,
 } from "@t3tools/contracts/agentAssignment";
 import { graphemeSegmenter } from "@t3tools/shared/graphemes";
+import * as AgentAssignmentWorktrees from "../agentTeams/AgentAssignmentWorktrees.ts";
 import * as AgentAssignments from "../agentTeams/AgentAssignments.ts";
 import * as AgentRegistry from "../agentTeams/AgentRegistry.ts";
 
@@ -533,6 +534,13 @@ type RunInterruptCommand = Extract<OrchestrationV2Command, { readonly type: "run
 type DispatchCommand =
   | Exclude<OrchestrationV2ServerCommand, { readonly type: "run.interrupt" }>
   | RunInterruptCommand;
+
+const assignmentWorkspaceCommandPrefix = "agent-assignment-workspace:";
+const assignmentForWorkspaceCommand = (command: DispatchCommand) =>
+  command.type === "thread.workspace.move" &&
+  command.commandId.startsWith(assignmentWorkspaceCommandPrefix)
+    ? AgentAssignmentId.make(command.commandId.slice(assignmentWorkspaceCommandPrefix.length))
+    : undefined;
 
 export interface OrchestratorV2DispatchResult {
   readonly sequence: number;
@@ -2127,6 +2135,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const runtimePolicy = yield* RuntimePolicyV2;
   const agentRegistry = yield* AgentRegistry.AgentRegistry;
   const agentAssignments = yield* AgentAssignments.AgentAssignments;
+  const agentWorktrees = yield* AgentAssignmentWorktrees.AgentAssignmentWorktrees;
   // Dispatch records the checkpoint root. ProviderTurnStartService discovers the live folders after commit.
   const resolveCheckpointCwd = (thread: OrchestrationV2AppThread, modelSelection: ModelSelection) =>
     runtimePolicy
@@ -2141,6 +2150,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     NonNullable<OrchestrationV2ProviderTurn["runAttemptId"]>
   >();
   const messageIntake = yield* KeyedLock.make<ThreadId>();
+  const assignmentLaunches = yield* KeyedLock.make<AgentAssignmentId>();
   const nativeImportLocks = yield* KeyedLock.make<ProviderThreadId>();
   // Read once: the policy is fixed for the server's life, and dispatch takes it as an input.
   const { managedPolicy } = serverSettings;
@@ -6047,6 +6057,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
 
     let workspaceChanged = false;
+    let workspaceBranch: string | null = null;
     if (command.type === "thread.workspace.move") {
       yield* refuseMovedThread(command, thread.handoff);
       const reject = (cause: string) =>
@@ -6060,6 +6071,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         thread.worktreePath !== command.expectedWorktreePath
       ) {
         return yield* reject("The thread's workspace changed. Try again.");
+      }
+      const assignmentId = assignmentForWorkspaceCommand(command);
+      if (assignmentId !== undefined) {
+        const prepared = yield* agentAssignments
+          .getWorkspacePreparation(assignmentId)
+          .pipe(mapDispatchError(command));
+        if (
+          prepared.assignment.threadId !== thread.id ||
+          prepared.projectId !== command.projectId ||
+          prepared.workspacePlan === null ||
+          prepared.workspacePlan.worktreePath !== command.worktreePath ||
+          prepared.workspacePlan.previousPath !== command.expectedWorktreePath
+        ) {
+          return yield* reject("The assignment workspace reservation changed.");
+        }
+        workspaceBranch = prepared.workspacePlan.branch;
       }
       if (thread.lineage.sideChat && command.projectId !== thread.projectId) {
         return yield* reject("Side chats cannot change projects.");
@@ -6578,7 +6605,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...thread,
             projectId: command.projectId,
             worktreePath: command.worktreePath,
-            ...(workspaceChanged ? { branch: null, branchPullRequest: null, updatedAt: now } : {}),
+            ...(workspaceChanged
+              ? { branch: workspaceBranch, branchPullRequest: null, updatedAt: now }
+              : {}),
           };
         case "thread.metadata.update": {
           const previousRecovery =
@@ -20279,7 +20308,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
           // The steer was already accepted. Its pending message drives recovery until
           // a follow-up commits, so a failed plan must not consume its command ID.
-          if (command.type === "message.dispatch" && command.steerFollowUpOfRunId !== undefined) {
+          if (
+            (command.type === "message.dispatch" &&
+              (command.steerFollowUpOfRunId !== undefined ||
+                assignmentIdForMessage(command.messageId) !== undefined)) ||
+            assignmentForWorkspaceCommand(command) !== undefined
+          ) {
             return yield* cause;
           }
           const rejectedAt = yield* DateTime.now;
@@ -20373,12 +20407,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);
     const assignmentId =
-      command.type === "message.dispatch" ? assignmentIdForMessage(command.messageId) : undefined;
+      command.type === "message.dispatch"
+        ? assignmentIdForMessage(command.messageId)
+        : assignmentForWorkspaceCommand(command);
     const persistCommandState =
       assignmentId === undefined
         ? undefined
         : Effect.gen(function* () {
             const { assignment } = yield* agentAssignments.getLaunch(assignmentId);
+            if (
+              command.type === "thread.workspace.move" &&
+              assignment.threadId === command.threadId
+            )
+              return;
             const runEvent = plan.events
               .filter((event) => event.type === "run.created")
               .find(({ payload }) => payload.userMessageId === assignment.messageId);
@@ -20387,7 +20428,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 reason: "resource_conflict",
               });
             }
-            yield* agentAssignments.linkResource(assignmentId, { runId: runEvent.payload.id });
+            yield* agentAssignments.linkRun(assignmentId, runEvent.payload.id);
           });
     const committed = yield* eventSink
       .commitCommand({
@@ -20644,6 +20685,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const dispatchWithReceipt = Effect.fnUntraced(function* (command: DispatchCommand) {
     if (
       command.commandId.startsWith(AGENT_ASSIGNMENT_MESSAGE_PREFIX) ||
+      command.commandId.startsWith(assignmentWorkspaceCommandPrefix) ||
       (command.type === "message.dispatch" &&
         command.messageId.startsWith(AGENT_ASSIGNMENT_MESSAGE_PREFIX)) ||
       (command.type === "thread.metadata.update" &&
@@ -20728,57 +20770,75 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       : dispatch;
   });
 
-  const launchAgentAssignment = Effect.fn("Orchestrator.launchAgentAssignment")(function* (
-    id: AgentAssignmentId,
-  ) {
-    const commandId = CommandId.make(`${AGENT_ASSIGNMENT_MESSAGE_PREFIX}${id}`);
-    const dispatchError = (cause: unknown) =>
-      new OrchestratorDispatchError({ commandId, commandType: "message.dispatch", cause });
-    const initial = yield* agentAssignments.getAssignment(id).pipe(Effect.mapError(dispatchError));
-    if (Option.isNone(initial)) return yield* dispatchError("The agent assignment does not exist.");
-    const { threadId } = initial.value;
+  const launchAgentAssignment = Effect.fn("Orchestrator.launchAgentAssignment")(
+    function* (id: AgentAssignmentId) {
+      const commandId = CommandId.make(`${AGENT_ASSIGNMENT_MESSAGE_PREFIX}${id}`);
+      const dispatchError = (cause: unknown) =>
+        new OrchestratorDispatchError({ commandId, commandType: "message.dispatch", cause });
+      const initial = yield* agentAssignments
+        .getAssignment(id)
+        .pipe(Effect.mapError(dispatchError));
+      if (Option.isNone(initial))
+        return yield* dispatchError("The agent assignment does not exist.");
+      const { threadId, runId } = initial.value;
+      if (runId !== null) return runId;
+      const preparation = yield* agentAssignments
+        .getWorkspacePreparation(id)
+        .pipe(Effect.mapError(dispatchError));
+      const workspace = yield* agentWorktrees
+        .prepare(preparation)
+        .pipe(Effect.mapError(dispatchError));
 
-    return yield* messageIntake.withLock(
-      threadId,
-      threadDispatch.withLock(
+      return yield* messageIntake.withLock(
         threadId,
-        Effect.gen(function* () {
-          const current = yield* agentAssignments
-            .getAssignment(id)
-            .pipe(Effect.mapError(dispatchError));
-          if (Option.isSome(current) && current.value.runId !== null) return current.value.runId;
-          const { assignment, instruction } = yield* agentAssignments
-            .getLaunch(id)
-            .pipe(Effect.mapError(dispatchError));
-          const revision = yield* agentRegistry
-            .getRevision({ agentId: assignment.agentId, revision: assignment.profileRevision })
-            .pipe(Effect.mapError(dispatchError));
-          if (Option.isNone(revision))
-            return yield* dispatchError("The assigned profile is unavailable.");
-          yield* dispatchWithReceiptEffect({
-            type: "message.dispatch",
-            commandId,
-            threadId,
-            messageId: assignment.messageId,
-            text: `Task: ${instruction}`,
-            attachments: [],
-            modelSelection: revision.value.profile.modelSelection,
-            freshContext: true,
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "agent",
-            creationSource: "server",
-          });
-          const launched = yield* agentAssignments
-            .getAssignment(id)
-            .pipe(Effect.mapError(dispatchError));
-          const runId = Option.getOrUndefined(launched)?.runId;
-          if (runId == null)
-            return yield* dispatchError("The assigned run could not be recovered.");
-          return runId;
-        }),
-      ),
-    );
-  });
+        threadDispatch.withLock(
+          threadId,
+          Effect.gen(function* () {
+            if (workspace !== null && preparation.threadWorkspace !== workspace.worktreePath) {
+              yield* dispatchWithReceiptEffect({
+                type: "thread.workspace.move",
+                commandId: CommandId.make(`${assignmentWorkspaceCommandPrefix}${id}`),
+                threadId,
+                projectId: preparation.projectId,
+                worktreePath: workspace.worktreePath,
+                expectedProjectId: preparation.projectId,
+                expectedWorktreePath: workspace.previousPath,
+              });
+            }
+            const { assignment, instruction } = yield* agentAssignments
+              .getLaunch(id)
+              .pipe(Effect.mapError(dispatchError));
+            const revision = yield* agentRegistry
+              .getRevision({ agentId: assignment.agentId, revision: assignment.profileRevision })
+              .pipe(Effect.mapError(dispatchError));
+            if (Option.isNone(revision))
+              return yield* dispatchError("The assigned profile is unavailable.");
+            yield* dispatchWithReceiptEffect({
+              type: "message.dispatch",
+              commandId,
+              threadId,
+              messageId: assignment.messageId,
+              text: `Task: ${instruction}`,
+              attachments: [],
+              modelSelection: revision.value.profile.modelSelection,
+              freshContext: true,
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "agent",
+              creationSource: "server",
+            });
+            const launched = yield* agentAssignments
+              .getAssignment(id)
+              .pipe(Effect.mapError(dispatchError));
+            const runId = Option.getOrUndefined(launched)?.runId;
+            if (runId == null)
+              return yield* dispatchError("The assigned run could not be recovered.");
+            return runId;
+          }),
+        ),
+      );
+    },
+    (effect, id) => assignmentLaunches.withLock(id, effect),
+  );
 
   const interruptRunFollowingRestart: OrchestratorV2Shape["interruptRunFollowingRestart"] =
     Effect.fn("Orchestrator.interruptRunFollowingRestart")(function* (command) {
@@ -22003,6 +22063,7 @@ export const layer: Layer.Layer<
   OrchestratorV2,
   never,
   | AgentAssignments.AgentAssignments
+  | AgentAssignmentWorktrees.AgentAssignmentWorktrees
   | AgentRegistry.AgentRegistry
   | BackgroundCompactions
   | CheckpointServiceV2

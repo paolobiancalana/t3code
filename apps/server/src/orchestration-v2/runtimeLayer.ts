@@ -1,5 +1,6 @@
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as AgentAssignments from "../agentTeams/AgentAssignments.ts";
+import * as AgentAssignmentWorktrees from "../agentTeams/AgentAssignmentWorktrees.ts";
 import * as AgentRegistry from "../agentTeams/AgentRegistry.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
@@ -186,10 +187,15 @@ const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(
   ),
 );
 
+const layerAgentAssignmentWorktrees = AgentAssignmentWorktrees.layer.pipe(
+  Layer.provide(Layer.merge(AgentAssignments.layer, GitVcsDriver.layer)),
+);
+
 const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       AgentAssignments.layer,
+      layerAgentAssignmentWorktrees,
       AgentRegistry.layer,
       DelegateLaunches.layer,
       BackgroundCompactionService.layer,
@@ -243,6 +249,7 @@ const layerOrchestratorProvided = Orchestrator.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       AgentAssignments.layer,
+      layerAgentAssignmentWorktrees,
       AgentRegistry.layer,
       BackgroundCompactionService.layer,
       layerCheckpointServiceProvided,

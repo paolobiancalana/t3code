@@ -318,21 +318,32 @@ it.effect(
           reject("identity_conflict"),
         );
         const worktreePath = "/assigned/implementation";
-        const linked = yield* assignments.linkResource(winner.id, { worktreePath });
-        assert.deepEqual(yield* assignments.linkResource(winner.id, { worktreePath }), linked);
+        const workspace = {
+          worktreePath,
+          previousPath: null,
+          gitDirectory: "/project/.git",
+          branch: "agent-implementation",
+          baseCommit: "base",
+          lockReason: "workspace-owner",
+        };
+        assert.deepEqual(yield* assignments.reserveWorkspace(winner.id, workspace), workspace);
+        assert.deepEqual(yield* assignments.reserveWorkspace(winner.id, workspace), workspace);
         assert.deepEqual(
           yield* Effect.flip(assignments.getLaunch(winner.id)),
           reject("workspace_changed"),
         );
         assert.deepEqual(
           yield* Effect.flip(
-            assignments.linkResource(winner.id, { worktreePath: "/assigned/another" }),
+            assignments.reserveWorkspace(winner.id, {
+              ...workspace,
+              worktreePath: "/assigned/another",
+            }),
           ),
           reject("resource_conflict"),
         );
         yield* assignments.settle(winner.id, "failed");
         assert.deepEqual(
-          yield* Effect.flip(assignments.linkResource(winner.id, { worktreePath })),
+          yield* Effect.flip(assignments.reserveWorkspace(winner.id, workspace)),
           reject("assignment_unavailable"),
         );
 
@@ -340,18 +351,18 @@ it.effect(
         assert.equal(retry.attempt, 2);
         const runId = RunId.make("assignment-run");
         const historicalRun = RunId.make("historical-run");
-        yield* assignments.linkResource(retry.id, { worktreePath });
+        yield* assignments.reserveWorkspace(retry.id, workspace);
         yield* sql`
           INSERT INTO orchestration_v2_projection_runs
             (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
           VALUES (${historicalRun}, ${retry.threadId}, 1, 'codex', 'completed', '2026-01-01', '{}')
         `;
         assert.deepEqual(
-          yield* Effect.flip(assignments.linkResource(retry.id, { runId: historicalRun })),
+          yield* Effect.flip(assignments.linkRun(retry.id, historicalRun)),
           reject("resource_conflict"),
         );
         assert.deepEqual(
-          yield* Effect.flip(assignments.linkResource(retry.id, { runId })),
+          yield* Effect.flip(assignments.linkRun(retry.id, runId)),
           reject("resource_conflict"),
         );
         yield* sql`
@@ -360,7 +371,7 @@ it.effect(
         VALUES (${runId}, ${retry.threadId}, 2, 'codex', 'running', '2026-01-01',
           json_object('userMessageId', ${retry.messageId}))
       `;
-        yield* assignments.linkResource(retry.id, { runId });
+        yield* assignments.linkRun(retry.id, runId);
         assert.deepEqual(
           yield* Effect.flip(assignments.settle(retry.id, "failed")),
           reject("thread_busy"),

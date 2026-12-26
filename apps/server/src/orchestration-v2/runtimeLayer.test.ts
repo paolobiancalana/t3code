@@ -2,6 +2,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import { AgentAssignmentId, AgentTaskId } from "@t3tools/contracts/agentAssignment";
 import { AgentTeamId, TeamAgentId, type AgentProfile } from "@t3tools/contracts/agentProfile";
+import { GitCommandError } from "@t3tools/contracts/git";
 import * as AgentAssignments from "../agentTeams/AgentAssignments.ts";
 import * as AgentRegistry from "../agentTeams/AgentRegistry.ts";
 import {
@@ -5386,7 +5387,7 @@ it.layer(layerSharedApplicationDataPlaneTest)("workflow agent steps", (it) => {
 it.layer(
   Layer.merge(AgentRegistry.layer, AgentAssignments.layer).pipe(
     Layer.provideMerge(layerSharedApplicationDataPlaneTest),
-    Layer.provideMerge(NodeServices.layer),
+    Layer.provideMerge(layerPlatformTest),
   ),
 )("agent profile delivery", (it) => {
   it.effect(
@@ -5650,6 +5651,215 @@ it.layer(
         assert.notEqual(turns[4]?.providerThreadId, turns[5]?.providerThreadId);
         assert.equal(turns[5]?.text, "Task: Check the candidate");
       }).pipe(TestClock.withLive),
+  );
+  it.effect("recovers a registered assignment worktree after a failed thread move", () =>
+    Effect.gen(function* () {
+      const projects = yield* ProjectService.ProjectService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const registry = yield* AgentRegistry.AgentRegistry;
+      const assignments = yield* AgentAssignments.AgentAssignments;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const fs = yield* FileSystem.FileSystem;
+      const git = yield* GitVcsDriver.GitVcsDriver;
+      const repository = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const gitRun = (args: ReadonlyArray<string>) =>
+        git.execute({ cwd: repository, args, operation: "test.agentWorktree" });
+      yield* gitRun(["init", "-b", "main"]);
+      yield* fs.writeFileString(`${repository}/notes.txt`, "base\n");
+      yield* gitRun(["add", "--", "notes.txt"]);
+      yield* gitRun([
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "Base",
+      ]);
+      const projectId = ProjectId.make("agent-worktree");
+      const threadId = ThreadId.make("agent-worktree");
+      const teamId = AgentTeamId.make("agent-worktree");
+      const agentId = TeamAgentId.make("agent-worktree");
+      const workspaceModel = { ...modelSelection, instanceId: alternateInstanceId };
+      yield* projects.create({
+        commandId: CommandId.make(`${threadId}:project`),
+        projectId,
+        title: "Worktree recovery",
+        workspaceRoot: repository,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`${threadId}:thread`),
+        threadId,
+        projectId,
+        title: "Assignment worktree",
+        modelSelection: workspaceModel,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "main",
+        worktreePath: null,
+      });
+      yield* registry.createTeam({ id: teamId, projectId, name: "Implementation" });
+      yield* registry.createAgent(
+        {
+          id: agentId,
+          teamId,
+          name: "Implementer",
+          managerId: null,
+          profile: {
+            instructions: "Check the assignment workspace.",
+            instructionRequirement: "application",
+            modelSelection: workspaceModel,
+            humanChannel: "manager",
+            outputMode: "structured",
+            nativeTools: [],
+            teamMcpServers: [],
+          },
+        },
+        "owner",
+      );
+      yield* registry.adoptThread(agentId, threadId);
+      const task = yield* assignments.createTask({
+        id: AgentTaskId.make("worktree-task"),
+        teamId,
+        title: "Read the checked-out file",
+        writeRepository: repository,
+        predecessors: [],
+      });
+      const { id } = yield* assignments.claim({
+        id: AgentAssignmentId.make("worktree-assignment"),
+        taskId: task.id,
+        agentId,
+        assignedBy: "owner",
+      });
+      const captured = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const launchedFrom = yield* Ref.make<ReadonlyArray<string>>([]);
+      const adapter = makeCapturingCodexAdapter(captured, {
+        modelSelection: workspaceModel,
+        providerIdentity: { instanceId: alternateInstanceId, driver },
+        response: "Done.",
+      });
+      const openSession = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          vi
+            .spyOn(alternateProviderInstance.orchestrationAdapter, "openSession")
+            .mockImplementation((input) =>
+              Ref.update(launchedFrom, (roots) => [...roots, input.runtimePolicy.cwd ?? ""]).pipe(
+                Effect.andThen(adapter.openSession(input)),
+              ),
+            ),
+        ),
+        (spy) =>
+          Effect.sync(() => {
+            spy.mockRestore();
+          }),
+      );
+      const createWorktree = git.createWorktree;
+      let checkoutInterrupted = false;
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          vi.spyOn(git, "createWorktree").mockImplementation((input, options) => {
+            if (checkoutInterrupted) return createWorktree(input, options);
+            checkoutInterrupted = true;
+            return Effect.fail(
+              new GitCommandError({
+                operation: "test.agentWorktree",
+                command: "git worktree add",
+                cwd: input.cwd,
+                detail: "Interrupted between the branch transaction and checkout.",
+              }),
+            );
+          }),
+        ),
+        (spy) =>
+          Effect.sync(() => {
+            spy.mockRestore();
+          }),
+      );
+      const commit = eventSink.commitCommand;
+      let interrupted = false;
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          vi.spyOn(eventSink, "commitCommand").mockImplementation((input) => {
+            if (input.commandType !== "thread.workspace.move" || interrupted) return commit(input);
+            interrupted = true;
+            return Effect.fail(
+              new EventSink.EventSinkWriteError({
+                eventCount: input.events.length,
+                commandId: input.commandId,
+              }),
+            );
+          }),
+        ),
+        (spy) =>
+          Effect.sync(() => {
+            spy.mockRestore();
+          }),
+      );
+      assert.instanceOf(
+        yield* Effect.flip(orchestrator.launchAgentAssignment(id)),
+        Orchestrator.OrchestratorDispatchError,
+      );
+      const plan = (yield* assignments.getWorkspacePreparation(id)).workspacePlan;
+      assert.isNotNull(plan);
+      const target = plan.worktreePath;
+      assert.isFalse(yield* fs.exists(target));
+      assert.equal((yield* gitRun(["rev-parse", plan.branch])).stdout.trim(), plan.baseCommit);
+      yield* fs.makeDirectory(target);
+      yield* fs.writeFileString(`${target}/foreign.txt`, "outside T3\n");
+      assert.instanceOf(
+        yield* Effect.flip(orchestrator.launchAgentAssignment(id)),
+        Orchestrator.OrchestratorDispatchError,
+      );
+      assert.equal(yield* fs.readFileString(`${target}/foreign.txt`), "outside T3\n");
+      yield* fs.remove(`${target}/foreign.txt`);
+      yield* fs.remove(target);
+      assert.instanceOf(
+        yield* Effect.flip(orchestrator.launchAgentAssignment(id)),
+        Orchestrator.OrchestratorDispatchError,
+      );
+      assert.equal(yield* fs.readFileString(`${target}/notes.txt`), "base\n");
+      assert.isNull((yield* threads.getThreadShell(threadId))?.worktreePath);
+      assert.lengthOf(openSession.mock.calls, 0);
+
+      yield* gitRun(["worktree", "unlock", target]);
+      assert.instanceOf(
+        yield* Effect.flip(orchestrator.launchAgentAssignment(id)),
+        Orchestrator.OrchestratorDispatchError,
+      );
+      assert.equal(yield* fs.readFileString(`${target}/notes.txt`), "base\n");
+      assert.isNull((yield* threads.getThreadShell(threadId))?.worktreePath);
+      yield* gitRun(["worktree", "lock", "--reason", plan.lockReason, target]);
+
+      const [runId, replayed] = yield* Effect.all(
+        [orchestrator.launchAgentAssignment(id), orchestrator.launchAgentAssignment(id)],
+        { concurrency: 2 },
+      );
+      assert.equal(replayed, runId);
+      const thread = yield* threads.getThreadShell(threadId);
+      assert.equal(thread?.worktreePath, target);
+      assert.equal(thread?.branch, plan.branch);
+      const driveEffects = yield* Effect.forever(
+        Effect.raceAll(EffectOutbox.EFFECT_LANES.map(worker.awaitWork)).pipe(
+          Effect.andThen(worker.drain()),
+        ),
+      ).pipe(Effect.forkScoped);
+      const finished = yield* Effect.raceFirst(
+        threads.waitForThread({ projectId, threadId, runId, timeoutMs: 2_000 }),
+        Fiber.join(driveEffects),
+      );
+      assert.equal(finished.run?.status, "completed");
+      assert.deepEqual(yield* Ref.get(launchedFrom), [target]);
+      assert.deepEqual(
+        (yield* Ref.get(captured)).map(({ text }) => text),
+        ["Task: Read the checked-out file"],
+      );
+      assert.equal((yield* gitRun(["branch", "--show-current"])).stdout.trim(), "main");
+    }).pipe(TestClock.withLive),
   );
 });
 
