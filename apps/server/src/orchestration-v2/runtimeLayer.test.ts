@@ -99,6 +99,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Context from "effect/Context";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
@@ -5412,14 +5413,18 @@ it.layer(layerSharedApplicationDataPlaneTest)("workflow agent steps", (it) => {
 
 const decodeManagerWriteResult = Schema.decodeUnknownEffect(AgentTeamManagerWriteResult);
 
+const AgentTeamTestQuota = Context.Service<Ref.Ref<number>>("AgentTeamTestQuota");
+
 const layerAgentCapacityProvider = Layer.effect(
   ProviderRegistry.ProviderRegistry,
   Effect.gen(function* () {
     const registry = yield* ProviderRegistry.ProviderRegistry;
+    const quota = yield* AgentTeamTestQuota;
     return {
       ...registry,
       getProviders: Effect.gen(function* () {
         const checkedAt = DateTime.formatIso(yield* DateTime.now);
+        const usedPercent = yield* Ref.get(quota);
         return [
           {
             instanceId: modelSelection.instanceId,
@@ -5435,7 +5440,7 @@ const layerAgentCapacityProvider = Layer.effect(
             skills: [],
             usageLimits: {
               checkedAt,
-              windows: [{ id: "secondary", kind: "weekly", label: "Weekly", usedPercent: 87 }],
+              windows: [{ id: "secondary", kind: "weekly", label: "Weekly", usedPercent }],
             },
           },
         ] as const;
@@ -5459,6 +5464,7 @@ it.layer(
   McpHttpServer.layerAgentTeamToolkit.pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provideMerge(AgentTeamManager.layer.pipe(Layer.provide(layerAgentCapacityProvider))),
+    Layer.provideMerge(Layer.effect(AgentTeamTestQuota, Ref.make(87))),
     Layer.provideMerge(
       Layer.mergeAll(
         AgentRegistry.layer,
@@ -5699,6 +5705,7 @@ it.layer(
           action: "assign",
           assignmentId,
           agentId,
+          priority: "review",
           task: {
             id: AgentTaskId.make("candidate-review"),
             title: "Verify candidate",
@@ -5717,6 +5724,38 @@ it.layer(
             },
           },
         } as const;
+        const quota = yield* AgentTeamTestQuota;
+        const ordinaryId = AgentAssignmentId.make("ordinary-review");
+        const ordinary = {
+          ...request,
+          assignmentId: ordinaryId,
+          priority: "ordinary",
+          task: { ...request.task, id: AgentTaskId.make("ordinary-task") },
+        } as const;
+        const waiting = yield* writeRpc(ordinary);
+        assert("admission" in waiting);
+        assert.equal(waiting.admission.waitCapacity?.band, "reserved");
+        const readWait = { action: "assignment", assignmentId: ordinaryId } as const;
+        assert.deepEqual((yield* call("t3_agent_team_read", readWait)).structuredContent, waiting);
+        assert.isTrue((yield* call("t3_agent_team_read", readWait, foreignThreadId)).isError);
+        const cancel = { action: "cancel_admission", assignmentId: ordinaryId } as const;
+        assert.isTrue((yield* call("t3_agent_team_write", cancel, foreignThreadId)).isError);
+        const cancelled = yield* writeRpc(cancel);
+        assert("admission" in cancelled);
+        assert.isNotNull(cancelled.admission.cancelledAt);
+        yield* Ref.set(quota, 84);
+        assert.deepEqual(yield* writeRpc(ordinary), cancelled);
+
+        yield* Ref.set(quota, 90);
+        const paused = yield* writeRpc(request);
+        assert("admission" in paused);
+        assert.equal(paused.admission.waitCapacity?.band, "paused");
+        const assignments = yield* AgentAssignments.AgentAssignments;
+        assert.isTrue(Option.isNone(yield* assignments.getAssignment(ordinaryId)));
+        assert.isTrue(Option.isNone(yield* assignments.getAssignment(assignmentId)));
+        assert.lengthOf((yield* orchestrator.getThreadProjection(workerThreadId)).runs, 0);
+
+        yield* Ref.set(quota, 85);
         const assigned = yield* call("t3_agent_team_write", request).pipe(
           Effect.ensuring(Deferred.succeed(releaseManager, undefined)),
         );

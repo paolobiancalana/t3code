@@ -14,6 +14,7 @@ import {
   type TeamAgent,
 } from "@t3tools/contracts/agentProfile";
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { resolveProjectProviderInstanceEnabled } from "@t3tools/contracts/settings";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
@@ -150,6 +151,24 @@ const make = Effect.gen(function* () {
     return assignment;
   });
 
+  const capacityForSelection = Effect.fn("AgentTeamManager.capacityForSelection")(function* (
+    projectId: ProjectId,
+    selection: ModelSelection,
+  ) {
+    const enabledForProject = resolveProjectProviderInstanceEnabled(
+      yield* settings.getSettings,
+      projectId,
+      selection.instanceId,
+    );
+    return evaluateProviderCapacity({
+      selection,
+      enabledForProject,
+      providers: yield* providerRegistry.getProviders,
+      instances: yield* providerInstances.listInstances,
+      now: yield* Clock.currentTimeMillis,
+    });
+  });
+
   const requireInheritedGrants = Effect.fn("AgentTeamManager.requireInheritedGrants")(function* (
     managerThreadId: ThreadId,
     profile: AgentProfile,
@@ -185,6 +204,21 @@ const make = Effect.gen(function* () {
     function* (managerThreadId: ThreadId, input: AgentTeamManagerRead) {
       const manager = yield* requireManager(managerThreadId, "t3_agent_team_read");
       if (input.action === "assignment") {
+        const admission = Option.getOrUndefined(
+          yield* assignments.getAdmission(input.assignmentId),
+        );
+        if (admission?.waitCapacity != null) {
+          const assignment = Option.getOrUndefined(
+            yield* assignments.getAssignment(input.assignmentId),
+          );
+          if (
+            assignment === undefined ||
+            (assignment.runId === null && assignment.settledAt === null)
+          ) {
+            yield* requireAgent(manager, admission.agentId);
+            return { admission };
+          }
+        }
         const assignment = yield* requireAssignmentAccess(manager, input.assignmentId);
         const pendingSuspension = Option.getOrUndefined(
           yield* assignments.getPendingSuspension(input.assignmentId),
@@ -206,20 +240,11 @@ const make = Effect.gen(function* () {
       });
       if (Option.isNone(revision)) return yield* denied();
       if (input.action === "provider_capacity") {
-        const selection = revision.value.profile.modelSelection;
-        const enabledForProject = resolveProjectProviderInstanceEnabled(
-          yield* settings.getSettings,
-          manager.projectId,
-          selection.instanceId,
-        );
         return {
-          capacity: evaluateProviderCapacity({
-            selection,
-            enabledForProject,
-            providers: yield* providerRegistry.getProviders,
-            instances: yield* providerInstances.listInstances,
-            now: yield* Clock.currentTimeMillis,
-          }),
+          capacity: yield* capacityForSelection(
+            manager.projectId,
+            revision.value.profile.modelSelection,
+          ),
         };
       }
       return { agent, revision: revision.value };
@@ -266,6 +291,14 @@ const make = Effect.gen(function* () {
         yield* requireAssignmentAccess(manager, input.evidenceAssignmentId);
         return { attestation: yield* assignments.recordCandidateAttestation(input) };
       }
+      if (input.action === "cancel_admission") {
+        const admission = Option.getOrUndefined(
+          yield* assignments.getAdmission(input.assignmentId),
+        );
+        if (admission === undefined) return yield* denied();
+        yield* requireAgent(manager, admission.agentId);
+        return { admission: yield* assignments.cancelAdmission(input.assignmentId) };
+      }
       const agent = yield* requireAgent(manager, input.agentId);
       switch (input.action) {
         case "revise_profile":
@@ -278,22 +311,45 @@ const make = Effect.gen(function* () {
           return { agent: yield* registry.releaseThread(agent.id, input.threadId) };
         case "assign": {
           yield* assignments.createTask({ ...input.task, teamId: manager.teamId });
-          const assignment = yield* assignments.claim({
+          const claim = {
             id: input.assignmentId,
             taskId: input.task.id,
             agentId: agent.id,
             assignedBy: actor,
+          };
+          const existing = Option.isSome(yield* assignments.getAssignment(claim.id))
+            ? yield* assignments.claim(claim)
+            : undefined;
+          const threadId = existing?.threadId ?? agent.threadId;
+          if (threadId === null) return yield* denied();
+          yield* requireProjectThread(threadId, manager.projectId);
+          if (existing && (existing.runId !== null || existing.settledAt !== null))
+            return { assignment: existing };
+          const revision = yield* registry.getRevision({
+            agentId: agent.id,
+            revision: existing?.profileRevision ?? agent.currentRevision,
           });
-          yield* requireProjectThread(assignment.threadId, manager.projectId);
-          if (assignment.runId === null) {
-            const revision = yield* registry.getRevision({
-              agentId: agent.id,
-              revision: assignment.profileRevision,
-            });
-            if (Option.isNone(revision)) return yield* denied();
-            yield* requireInheritedGrants(managerThreadId, revision.value.profile);
+          if (Option.isNone(revision)) return yield* denied();
+          yield* requireInheritedGrants(managerThreadId, revision.value.profile);
+          const capacity = yield* capacityForSelection(
+            manager.projectId,
+            revision.value.profile.modelSelection,
+          );
+          const priority = input.priority ?? "ordinary";
+          const usesReserve =
+            capacity.band === "reserved" &&
+            (priority === "review" ||
+              priority === "qa" ||
+              (priority === "unblock" && (yield* assignments.unblocksTask(claim.taskId))));
+          const waitCapacity = capacity.band === "ordinary" || usesReserve ? null : capacity;
+          const admission = yield* assignments.recordAdmission(
+            { ...claim, priority },
+            waitCapacity,
+          );
+          if (admission.cancelledAt !== null || admission.waitCapacity !== null) {
+            return { admission };
           }
-          return { assignment };
+          return { assignment: existing ?? (yield* assignments.claim(claim)) };
         }
       }
     },
@@ -306,7 +362,12 @@ const make = Effect.gen(function* () {
     input: AgentTeamManagerWrite,
   ) {
     const result = yield* prepareWrite(managerThreadId, input);
-    if (!("assignment" in result) || result.assignment.runId !== null) return result;
+    if (
+      !("assignment" in result) ||
+      result.assignment.runId !== null ||
+      result.assignment.settledAt !== null
+    )
+      return result;
     // The durable claim survives a failed launch; Git and dispatch run outside the SQL transaction.
     yield* orchestrator.launchAgentAssignment(result.assignment.id).pipe(
       Effect.tapError((cause) =>

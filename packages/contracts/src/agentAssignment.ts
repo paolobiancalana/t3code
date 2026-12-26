@@ -86,6 +86,9 @@ export const ClaimAgentAssignment = Schema.Struct({
 });
 export type ClaimAgentAssignment = typeof ClaimAgentAssignment.Type;
 
+export const AgentAssignmentPriority = Schema.Literals(["ordinary", "review", "qa", "unblock"]);
+export type AgentAssignmentPriority = typeof AgentAssignmentPriority.Type;
+
 export const AgentAssignmentOutcome = Schema.Literals(["completed", "failed", "cancelled"]);
 export type AgentAssignmentOutcome = typeof AgentAssignmentOutcome.Type;
 

@@ -233,8 +233,22 @@ it.effect(
       ];
       const reject = (reason: AgentAssignments.AgentAssignmentRejected["reason"]) =>
         new AgentAssignments.AgentAssignmentRejected({ reason });
+      const pendingRequest = {
+        ...initialClaims[0]!,
+        id: AgentAssignmentId.make("pending-quota"),
+        taskId: competing.id,
+        priority: "ordinary",
+      } as const;
+      const cancelledRequest = { ...pendingRequest, id: AgentAssignmentId.make("cancelled-quota") };
+      const waitCapacity = {
+        instanceId: profile.modelSelection.instanceId,
+        model: profile.modelSelection.model,
+        band: "paused",
+        reason: "quota_ceiling",
+        nextCheckAt: "2026-01-03T00:00:00.000Z",
+      } as const;
 
-      const winner = yield* Effect.gen(function* () {
+      const { winner, pending, cancelled } = yield* Effect.gen(function* () {
         const registry = yield* AgentRegistry.AgentRegistry;
         const assignments = yield* AgentAssignments.AgentAssignments;
         const sql = yield* SqlClient.SqlClient;
@@ -270,8 +284,19 @@ it.effect(
           yield* Effect.flip(assignments.createTask({ ...predecessor, title: "Different" })),
           reject("identity_conflict"),
         );
+        assert.isFalse(yield* assignments.unblocksTask(predecessor.id));
         yield* assignments.createTask(successor);
+        assert.isTrue(yield* assignments.unblocksTask(predecessor.id));
         yield* assignments.createTask(competing);
+        const pending = yield* assignments.recordAdmission(pendingRequest, waitCapacity);
+        yield* assignments.recordAdmission(cancelledRequest, waitCapacity);
+        const cancelled = yield* assignments.cancelAdmission(cancelledRequest.id);
+        assert.deepEqual(
+          yield* Effect.flip(
+            assignments.recordAdmission({ ...pendingRequest, priority: "qa" }, null),
+          ),
+          reject("identity_conflict"),
+        );
         const privateUseId = AgentTaskId.make("\uE000");
         const emojiId = AgentTaskId.make("😀");
         yield* assignments.createTask({ ...competing, id: privateUseId });
@@ -339,12 +364,27 @@ it.effect(
           yield* Effect.flip(registry.releaseThread(claim.agentId, claim.threadId)),
           new AgentRegistry.AgentRegistryRejected({ reason: "thread_busy" }),
         );
-        return claim;
+        return { winner: claim, pending, cancelled };
       }).pipe(Effect.provide(agentLayer));
 
       const { retry, runId, suspensionRequest, suspension } = yield* Effect.gen(function* () {
         const assignments = yield* AgentAssignments.AgentAssignments;
         const sql = yield* SqlClient.SqlClient;
+        assert.deepEqual(Option.getOrThrow(yield* assignments.getAdmission(pending.id)), pending);
+        assert.deepEqual(
+          yield* Effect.flip(assignments.claim(pendingRequest)),
+          reject("admission_pending"),
+        );
+        assert.deepEqual(yield* assignments.cancelAdmission(cancelled.id), cancelled);
+        assert.deepEqual(yield* assignments.recordAdmission(cancelledRequest, null), cancelled);
+        assert.deepEqual(
+          yield* Effect.flip(assignments.claim(cancelledRequest)),
+          reject("admission_pending"),
+        );
+        assert.deepEqual(yield* assignments.recordAdmission(pendingRequest, null), {
+          ...pending,
+          waitCapacity: null,
+        });
         assert.deepEqual(Option.getOrThrow(yield* assignments.getAssignment(winner.id)), winner);
         assert.deepEqual(yield* assignments.claim(winner), winner);
         assert.deepEqual(

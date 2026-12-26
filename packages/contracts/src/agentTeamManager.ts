@@ -4,10 +4,12 @@ import * as Struct from "effect/Struct";
 import {
   AgentAssignment,
   AgentAssignmentId,
+  AgentAssignmentPriority,
   AgentAssignmentSuspension,
   AgentAssignmentSuspensionId,
   AgentCandidate,
   AgentCandidateAttestation,
+  ClaimAgentAssignment,
   CreateAgentTask,
   PublishAgentCandidate,
 } from "./agentAssignment.ts";
@@ -82,6 +84,15 @@ export const AgentProviderCapacity = Schema.Struct({
 });
 export type AgentProviderCapacity = typeof AgentProviderCapacity.Type;
 
+export const AgentAssignmentAdmission = Schema.Struct({
+  ...ClaimAgentAssignment.fields,
+  priority: AgentAssignmentPriority,
+  requestedAt: IsoDateTime,
+  waitCapacity: Schema.NullOr(AgentProviderCapacity),
+  cancelledAt: Schema.NullOr(IsoDateTime),
+});
+export type AgentAssignmentAdmission = typeof AgentAssignmentAdmission.Type;
+
 export const AgentTeamManagerWrite = Schema.Union([
   Schema.Struct({ action: Schema.Literal("create_agent"), agent: NewAgent }),
   Schema.Struct({
@@ -105,6 +116,11 @@ export const AgentTeamManagerWrite = Schema.Union([
     agentId: TeamAgentId,
     assignmentId: AgentAssignmentId,
     task: CreateAgentTask.mapFields(Struct.omit(["teamId"])),
+    priority: Schema.optionalKey(AgentAssignmentPriority),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("cancel_admission"),
+    assignmentId: AgentAssignmentId,
   }),
   Schema.Struct({
     action: Schema.Literal("request_suspension"),
@@ -138,6 +154,7 @@ export const AgentTeamManagerReadResult = Schema.Union([
   }),
   Schema.Struct({ capacity: AgentProviderCapacity }),
   Schema.Struct({ candidate: Schema.NullOr(AgentCandidate) }),
+  Schema.Struct({ admission: AgentAssignmentAdmission }),
 ]);
 export type AgentTeamManagerReadResult = typeof AgentTeamManagerReadResult.Type;
 
@@ -148,6 +165,7 @@ export const AgentTeamManagerWriteResult = Schema.Union([
   Schema.Struct({ suspension: AgentAssignmentSuspension }),
   Schema.Struct({ candidate: AgentCandidate }),
   Schema.Struct({ attestation: AgentCandidateAttestation }),
+  Schema.Struct({ admission: AgentAssignmentAdmission }),
 ]);
 export type AgentTeamManagerWriteResult = typeof AgentTeamManagerWriteResult.Type;
 

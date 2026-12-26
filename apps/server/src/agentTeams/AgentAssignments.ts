@@ -18,6 +18,10 @@ import {
 } from "@t3tools/contracts/agentAssignment";
 import { AgentTeamId } from "@t3tools/contracts/agentProfile";
 import {
+  AgentAssignmentAdmission,
+  AgentProviderCapacity,
+} from "@t3tools/contracts/agentTeamManager";
+import {
   ProjectId,
   ThreadId,
   TrimmedNonEmptyString,
@@ -54,6 +58,8 @@ const rejections = {
   agent_unavailable: "The agent must have an active primary thread in the team's project.",
   thread_busy: "The agent's thread is busy.",
   assignment_conflict: "The task, agent or write repository is already assigned.",
+  admission_pending: "This assignment is waiting for provider capacity.",
+  admission_unavailable: "There is no unclaimed admission request to cancel.",
   assignment_unavailable: "The assignment is missing or already settled.",
   assignment_run_changed: "The requested run is no longer active for this assignment.",
   suspension_conflict: "The assignment already has a pending suspension request.",
@@ -86,10 +92,12 @@ export class AgentAssignmentStorageError extends Schema.TaggedError<AgentAssignm
 ) {}
 
 type AssignmentError = AgentAssignmentRejected | AgentAssignmentStorageError;
+type AdmissionRequest = ClaimAgentAssignment & Pick<AgentAssignmentAdmission, "priority">;
 
 const DELIVERY_MAX_BYTES = 16_384;
 const deliveryJson = Schema.fromJsonString(AgentTaskDelivery);
 const resultJson = Schema.fromJsonString(OrchestrationV2RunOutput);
+const waitCapacityJson = Schema.fromJsonString(AgentProviderCapacity);
 const equivalentDeliveries = Schema.toEquivalence(Schema.NullOr(AgentTaskDelivery));
 const decodeCandidateVerdict = Schema.decodeUnknownOption(AgentCandidateVerdict);
 
@@ -137,6 +145,17 @@ export class AgentAssignments extends Context.Service<
     readonly claim: (
       input: ClaimAgentAssignment,
     ) => Effect.Effect<AgentAssignment, AssignmentError>;
+    readonly getAdmission: (
+      id: AgentAssignmentId,
+    ) => Effect.Effect<Option.Option<AgentAssignmentAdmission>, AssignmentError>;
+    readonly recordAdmission: (
+      input: AdmissionRequest,
+      waitCapacity: AgentProviderCapacity | null,
+    ) => Effect.Effect<AgentAssignmentAdmission, AssignmentError>;
+    readonly cancelAdmission: (
+      id: AgentAssignmentId,
+    ) => Effect.Effect<AgentAssignmentAdmission, AssignmentError>;
+    readonly unblocksTask: (id: AgentTaskId) => Effect.Effect<boolean, AssignmentError>;
     readonly getAssignment: (
       id: AgentAssignmentId,
     ) => Effect.Effect<Option.Option<AgentAssignment>, AssignmentError>;
@@ -219,6 +238,19 @@ const make = Effect.gen(function* () {
       result: Schema.NullOr(resultJson),
     }),
     execute: (id) => sql`SELECT ${assignmentColumns} FROM agent_assignments WHERE id = ${id}`,
+  });
+  const findAdmission = SqlSchema.findOneOption({
+    Request: AgentAssignmentId,
+    Result: Schema.Struct({
+      ...AgentAssignmentAdmission.fields,
+      waitCapacity: Schema.NullOr(waitCapacityJson),
+    }),
+    execute: (id) => sql`
+      SELECT id, task_id AS "taskId", agent_id AS "agentId", assigned_by AS "assignedBy",
+        priority, requested_at AS "requestedAt", wait_capacity_json AS "waitCapacity",
+        cancelled_at AS "cancelledAt"
+      FROM agent_assignment_admissions WHERE id = ${id}
+    `,
   });
   const suspensionColumns = sql`
     suspension.id, suspension.assignment_id AS "assignmentId", suspension.run_id AS "runId",
@@ -470,6 +502,82 @@ const make = Effect.gen(function* () {
     Effect.mapError(assignmentError),
   );
 
+  const recordAdmission = Effect.fn("AgentAssignments.recordAdmission")(
+    function* (input: AdmissionRequest, waitCapacity: AgentProviderCapacity | null) {
+      const { id, taskId, agentId, assignedBy, priority } = input;
+      const existing = Option.getOrUndefined(yield* findAdmission(id));
+      if (existing !== undefined) {
+        if (
+          existing.taskId !== taskId ||
+          existing.agentId !== agentId ||
+          existing.assignedBy !== assignedBy ||
+          existing.priority !== priority
+        ) {
+          return yield* new AgentAssignmentRejected({ reason: "identity_conflict" });
+        }
+        if (existing.cancelledAt !== null) return existing;
+      }
+      const task = yield* findTask(taskId);
+      if (Option.isNone(task) || task.value.completedAt !== null) {
+        return yield* new AgentAssignmentRejected({ reason: "task_unavailable" });
+      }
+      const requestedAt = existing?.requestedAt ?? DateTime.formatIso(yield* DateTime.now);
+      const encoded =
+        waitCapacity === null ? null : yield* Schema.encodeEffect(waitCapacityJson)(waitCapacity);
+      yield* sql`
+        INSERT INTO agent_assignment_admissions
+          (id, team_id, task_id, agent_id, assigned_by, priority, requested_at, wait_capacity_json)
+        VALUES (${id}, ${task.value.teamId}, ${taskId}, ${agentId}, ${assignedBy}, ${priority}, ${requestedAt}, ${encoded})
+        ON CONFLICT (id) DO UPDATE SET wait_capacity_json = excluded.wait_capacity_json
+      `;
+      return {
+        id,
+        taskId,
+        agentId,
+        assignedBy,
+        priority,
+        requestedAt,
+        waitCapacity,
+        cancelledAt: null,
+      };
+    },
+    sql.withTransaction,
+    Effect.mapError(assignmentError),
+  );
+
+  const cancelAdmission = Effect.fn("AgentAssignments.cancelAdmission")(
+    function* (id: AgentAssignmentId) {
+      const admission = Option.getOrUndefined(yield* findAdmission(id));
+      if (admission?.cancelledAt) return admission;
+      if (
+        admission === undefined ||
+        admission.waitCapacity === null ||
+        Option.isSome(yield* findAssignment(id))
+      ) {
+        return yield* new AgentAssignmentRejected({ reason: "admission_unavailable" });
+      }
+      const cancelledAt = DateTime.formatIso(yield* DateTime.now);
+      yield* sql`UPDATE agent_assignment_admissions SET cancelled_at = ${cancelledAt} WHERE id = ${id}`;
+      return { ...admission, cancelledAt };
+    },
+    sql.withTransaction,
+    Effect.mapError(assignmentError),
+  );
+
+  const unblocksTask = Effect.fn("AgentAssignments.unblocksTask")(
+    function* (id: AgentTaskId) {
+      const rows = yield* sql`
+        SELECT 1 FROM agent_task_predecessors AS link
+        JOIN agent_tasks AS dependent ON dependent.id = link.task_id
+        WHERE link.predecessor_id = ${id} AND dependent.completed_at IS NULL
+        LIMIT 1
+      `;
+      return rows.length !== 0;
+    },
+    NodeSqliteClient.readOnly,
+    Effect.mapError(assignmentError),
+  );
+
   const claim = Effect.fn("AgentAssignments.claim")(
     function* (input: ClaimAgentAssignment) {
       const existing = yield* findAssignment(input.id);
@@ -487,6 +595,19 @@ const make = Effect.gen(function* () {
       const task = yield* findTask(input.taskId);
       if (Option.isNone(task) || task.value.completedAt !== null) {
         return yield* new AgentAssignmentRejected({ reason: "task_unavailable" });
+      }
+      const admission = Option.getOrUndefined(yield* findAdmission(input.id));
+      if (admission !== undefined) {
+        if (
+          admission.taskId !== input.taskId ||
+          admission.agentId !== input.agentId ||
+          admission.assignedBy !== input.assignedBy
+        ) {
+          return yield* new AgentAssignmentRejected({ reason: "identity_conflict" });
+        }
+        if (admission.waitCapacity !== null) {
+          return yield* new AgentAssignmentRejected({ reason: "admission_pending" });
+        }
       }
       const waiting = yield* sql`
         SELECT 1 FROM agent_task_predecessors AS link
@@ -927,6 +1048,14 @@ const make = Effect.gen(function* () {
       Effect.mapError(assignmentError),
     ),
     claim,
+    getAdmission: Effect.fn("AgentAssignments.getAdmission")(
+      findAdmission,
+      NodeSqliteClient.readOnly,
+      Effect.mapError(assignmentError),
+    ),
+    recordAdmission,
+    cancelAdmission,
+    unblocksTask,
     getAssignment: Effect.fn("AgentAssignments.getAssignment")(
       findAssignment,
       NodeSqliteClient.readOnly,
