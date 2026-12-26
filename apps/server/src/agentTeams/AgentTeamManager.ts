@@ -191,6 +191,13 @@ const make = Effect.gen(function* () {
         );
         return { assignment, ...(pendingSuspension ? { pendingSuspension } : {}) };
       }
+      if (input.action === "candidate") {
+        const assignment = yield* requireAssignmentAccess(manager, input.assignmentId);
+        const candidate = Option.getOrNull(
+          yield* assignments.getCandidate(assignment.taskId, input.revision ?? null),
+        );
+        return { candidate: candidate?.assignmentId === assignment.id ? candidate : null };
+      }
       const agent = yield* requireAgent(manager, input.agentId, true);
       const revision = yield* registry.getRevision({
         agentId: agent.id,
@@ -249,6 +256,15 @@ const make = Effect.gen(function* () {
               })
             : yield* assignments.withdrawManualSuspension({ id, assignmentId, actor });
         return { suspension };
+      }
+      if (input.action === "publish_candidate") {
+        yield* requireAssignmentAccess(manager, input.assignmentId);
+        return { candidate: yield* assignments.publishCandidate(input, actor) };
+      }
+      if (input.action === "record_candidate_attestation") {
+        yield* requireAssignmentAccess(manager, input.assignmentId);
+        yield* requireAssignmentAccess(manager, input.evidenceAssignmentId);
+        return { attestation: yield* assignments.recordCandidateAttestation(input) };
       }
       const agent = yield* requireAgent(manager, input.agentId);
       switch (input.action) {

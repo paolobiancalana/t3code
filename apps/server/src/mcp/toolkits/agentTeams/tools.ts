@@ -24,7 +24,7 @@ export const AgentTeamToolkit = Toolkit.make(
   Tool.make("t3_agent_team_read", {
     ...common,
     description:
-      "Read an agent's profile, provider quota band for its current model, or a direct report's assignment with its validated result and any pending suspension request.",
+      "Read an agent's profile or provider quota band, a direct report's assignment and pending suspension, or a candidate revision with review and QA attestations.",
     parameters: Schema.Struct({ request: AgentTeamManagerRead }),
     success: AgentTeamManagerReadResult,
   })
@@ -34,7 +34,7 @@ export const AgentTeamToolkit = Toolkit.make(
   Tool.make("t3_agent_team_write", {
     ...common,
     description:
-      "Manage a direct report's profile, thread, typed tasks, or suspension requests. When retrying an assignment or suspension request, keep its ID and arguments.",
+      "Manage direct reports' profiles, threads, typed tasks and suspensions. Publish a candidate commit using its expected revision (null for the first). Record a completed read-only evidence assignment whose result has taskId, revision and commitSha for the candidate, kind review or qa, and verdict passed or failed. Retrying a write requires the same arguments.",
     parameters: Schema.Struct({ request: AgentTeamManagerWrite }),
     dependencies: [...common.dependencies, ThreadManagementService.ThreadManagementService],
     success: AgentTeamManagerWriteResult,

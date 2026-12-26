@@ -6,7 +6,10 @@ import {
   AgentAssignmentId,
   AgentAssignmentSuspension,
   AgentAssignmentSuspensionId,
+  AgentCandidate,
+  AgentCandidateAttestation,
   CreateAgentTask,
+  PublishAgentCandidate,
 } from "./agentAssignment.ts";
 import {
   AgentProfile,
@@ -44,6 +47,11 @@ export const AgentTeamManagerRead = Schema.Union([
     revision: Schema.optionalKey(PositiveInt),
   }),
   Schema.Struct({ action: Schema.Literal("assignment"), assignmentId: AgentAssignmentId }),
+  Schema.Struct({
+    action: Schema.Literal("candidate"),
+    assignmentId: AgentAssignmentId,
+    revision: Schema.optionalKey(PositiveInt),
+  }),
   Schema.Struct({ action: Schema.Literal("provider_capacity"), agentId: TeamAgentId }),
 ]);
 export type AgentTeamManagerRead = typeof AgentTeamManagerRead.Type;
@@ -109,6 +117,16 @@ export const AgentTeamManagerWrite = Schema.Union([
     assignmentId: AgentAssignmentId,
     suspensionId: AgentAssignmentSuspensionId,
   }),
+  Schema.Struct({
+    action: Schema.Literal("publish_candidate"),
+    ...PublishAgentCandidate.fields,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("record_candidate_attestation"),
+    assignmentId: AgentAssignmentId,
+    candidateRevision: PositiveInt,
+    evidenceAssignmentId: AgentAssignmentId,
+  }),
 ]);
 export type AgentTeamManagerWrite = typeof AgentTeamManagerWrite.Type;
 
@@ -119,6 +137,7 @@ export const AgentTeamManagerReadResult = Schema.Union([
     pendingSuspension: Schema.optionalKey(AgentAssignmentSuspension),
   }),
   Schema.Struct({ capacity: AgentProviderCapacity }),
+  Schema.Struct({ candidate: Schema.NullOr(AgentCandidate) }),
 ]);
 export type AgentTeamManagerReadResult = typeof AgentTeamManagerReadResult.Type;
 
@@ -127,6 +146,8 @@ export const AgentTeamManagerWriteResult = Schema.Union([
   Schema.Struct({ revision: AgentProfileRevision }),
   Schema.Struct({ assignment: AgentAssignment }),
   Schema.Struct({ suspension: AgentAssignmentSuspension }),
+  Schema.Struct({ candidate: AgentCandidate }),
+  Schema.Struct({ attestation: AgentCandidateAttestation }),
 ]);
 export type AgentTeamManagerWriteResult = typeof AgentTeamManagerWriteResult.Type;
 

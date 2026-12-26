@@ -1,6 +1,7 @@
 import {
   AgentAssignmentId,
   AgentAssignmentSuspensionId,
+  type AgentCandidateAttestation,
   AgentTaskId,
 } from "@t3tools/contracts/agentAssignment";
 import { AgentTeamId, TeamAgentId, type AgentProfile } from "@t3tools/contracts/agentProfile";
@@ -208,6 +209,12 @@ it.effect(
         title: "Review",
         writeRepository: null,
         predecessors: [predecessor.id],
+        delivery: {
+          version: 1 as const,
+          inputSchema: {},
+          input: null,
+          resultSchema: { type: "object" },
+        },
       };
       const competing = { ...predecessor, id: AgentTaskId.make("competing") };
       const initialClaims = [
@@ -414,7 +421,7 @@ it.effect(
         return { retry, runId, suspensionRequest, suspension };
       }).pipe(Effect.provide(agentLayer));
 
-      yield* Effect.gen(function* () {
+      const { candidate, proofs, next } = yield* Effect.gen(function* () {
         const assignments = yield* AgentAssignments.AgentAssignments;
         const sql = yield* SqlClient.SqlClient;
         assert.deepEqual(
@@ -436,13 +443,124 @@ it.effect(
         const settled = yield* assignments.settle(retry.id, "completed");
         assert.deepEqual(yield* assignments.settle(retry.id, "completed"), settled);
         assert.isTrue(Option.isNone(yield* assignments.getPendingSuspension(retry.id)));
-        const ready = yield* assignments.claim({
-          ...retry,
-          id: AgentAssignmentId.make("review"),
-          taskId: successor.id,
-        });
+        const publish = {
+          assignmentId: retry.id,
+          commitSha: "a".repeat(40),
+          expectedRevision: null,
+        };
+        const candidate = yield* assignments.publishCandidate(publish, "manager");
+        const reviewer = retry.agentId === memberId ? agentId : memberId;
+        const qaAgent = TeamAgentId.make("qa");
+        const qaThread = ThreadId.make("qa-thread");
+        const registry = yield* AgentRegistry.AgentRegistry;
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_threads
+            (thread_id, project_id, title, default_provider, provider_instance_id, runtime_mode,
+             interaction_mode, created_at, updated_at, payload_json)
+          VALUES (${qaThread}, ${projectId}, 'QA', 'codex', 'codex', 'auto', 'default', '2026-01-01', '2026-01-01', '{}')
+        `;
+        yield* registry.createAgent(
+          { id: qaAgent, teamId, name: "QA", managerId: agentId, profile },
+          "owner",
+        );
+        yield* registry.adoptThread(qaAgent, qaThread);
+        const finishEvidence = (
+          name: string,
+          agentId: typeof reviewer,
+          kind: AgentCandidateAttestation["kind"],
+          commitSha = candidate.commitSha,
+        ) =>
+          Effect.gen(function* () {
+            const taskId = AgentTaskId.make(name);
+            const claim = {
+              id: AgentAssignmentId.make(name),
+              taskId,
+              agentId,
+              assignedBy: "manager",
+            };
+            yield* assignments.createTask({
+              ...successor,
+              id: taskId,
+            });
+            const evidence = yield* assignments.claim(claim);
+            const runId = RunId.make(name);
+            const output = JSON.stringify({
+              value: {
+                taskId: candidate.taskId,
+                revision: candidate.revision,
+                commitSha,
+                kind,
+                verdict: "passed",
+              },
+              submittedAt: "2026-01-01T00:00:00.000Z",
+            });
+            yield* sql`
+            INSERT INTO orchestration_v2_projection_runs
+              (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+            SELECT ${runId}, ${evidence.threadId}, coalesce(max(ordinal), 0) + 1, 'codex', 'completed',
+              '2026-01-01', json_object('userMessageId', ${evidence.messageId}, 'output', json(${output}))
+            FROM orchestration_v2_projection_runs WHERE thread_id = ${evidence.threadId}
+          `;
+            yield* assignments.linkRun(evidence.id, runId);
+            return yield* assignments.settle(evidence.id, "completed");
+          });
+        const ready = yield* finishEvidence(successor.id, reviewer, "review");
         assert.equal(ready.attempt, 1);
         assert.equal(ready.taskId, successor.id);
+        const record = (evidenceAssignmentId: AgentAssignmentId) =>
+          assignments.recordCandidateAttestation({
+            assignmentId: retry.id,
+            candidateRevision: candidate.revision,
+            evidenceAssignmentId,
+          });
+        const proof = yield* record(ready.id);
+        assert.deepEqual(yield* record(ready.id), proof);
+        const invalid = reject("candidate_evidence_invalid");
+        const selfReview = yield* finishEvidence("self-review", retry.agentId, "qa");
+        assert.deepEqual(yield* Effect.flip(record(selfReview.id)), invalid);
+        const sameReviewer = yield* finishEvidence("same-reviewer", reviewer, "qa");
+        assert.deepEqual(yield* Effect.flip(record(sameReviewer.id)), invalid);
+        const wrongSha = yield* finishEvidence("wrong-sha", qaAgent, "qa", "b".repeat(40));
+        assert.deepEqual(yield* Effect.flip(record(wrongSha.id)), invalid);
+        const qa = yield* finishEvidence("qa", qaAgent, "qa");
+        const proofs = [yield* record(qa.id), proof];
+        const updates = yield* Effect.forEach(
+          ["c".repeat(40), "d".repeat(40)],
+          (commitSha) =>
+            Effect.result(
+              assignments.publishCandidate(
+                { ...publish, expectedRevision: candidate.revision, commitSha },
+                "manager",
+              ),
+            ),
+          { concurrency: 2 },
+        );
+        const accepted = updates.filter(Result.isSuccess);
+        assert.lengthOf(accepted, 1);
+        assert.deepEqual(
+          updates.filter(Result.isFailure).map((result) => result.failure),
+          [reject("candidate_changed")],
+        );
+        const next = accepted[0]!.success;
+        assert.deepEqual(next.attestations, []);
+        assert.deepEqual(yield* Effect.flip(record(ready.id)), reject("candidate_changed"));
+        assert.deepEqual(yield* assignments.publishCandidate(publish, "manager"), {
+          ...candidate,
+          attestations: proofs,
+        });
+        return { candidate, proofs, next };
+      }).pipe(Effect.provide(agentLayer));
+
+      yield* Effect.gen(function* () {
+        const assignments = yield* AgentAssignments.AgentAssignments;
+        assert.deepEqual(
+          Option.getOrThrow(yield* assignments.getCandidate(candidate.taskId, null)),
+          next,
+        );
+        assert.deepEqual(
+          Option.getOrThrow(yield* assignments.getCandidate(candidate.taskId, candidate.revision)),
+          { ...candidate, attestations: proofs },
+        );
       }).pipe(Effect.provide(agentLayer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );

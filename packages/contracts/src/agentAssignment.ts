@@ -103,3 +103,41 @@ export const AgentAssignment = Schema.Struct({
   result: Schema.NullOr(OrchestrationV2RunOutput),
 });
 export type AgentAssignment = typeof AgentAssignment.Type;
+
+const CandidateCommitSha = Schema.String.check(Schema.isPattern(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/));
+
+export const PublishAgentCandidate = Schema.Struct({
+  assignmentId: AgentAssignmentId,
+  commitSha: CandidateCommitSha,
+  expectedRevision: Schema.NullOr(PositiveInt),
+});
+export type PublishAgentCandidate = typeof PublishAgentCandidate.Type;
+
+const AgentCandidateRevision = Schema.Struct({
+  taskId: AgentTaskId,
+  revision: PositiveInt,
+  commitSha: CandidateCommitSha,
+});
+
+export const AgentCandidateVerdict = Schema.Struct({
+  ...AgentCandidateRevision.fields,
+  kind: Schema.Literals(["review", "qa"]),
+  verdict: Schema.Literals(["passed", "failed"]),
+});
+
+export const AgentCandidateAttestation = Schema.Struct({
+  ...AgentCandidateVerdict.fields,
+  assignmentId: AgentAssignmentId,
+  agentId: TeamAgentId,
+  recordedAt: IsoDateTime,
+});
+export type AgentCandidateAttestation = typeof AgentCandidateAttestation.Type;
+
+export const AgentCandidate = Schema.Struct({
+  ...AgentCandidateRevision.fields,
+  assignmentId: AgentAssignmentId,
+  publishedBy: TrimmedNonEmptyString,
+  publishedAt: IsoDateTime,
+  attestations: Schema.Array(AgentCandidateAttestation),
+});
+export type AgentCandidate = typeof AgentCandidate.Type;

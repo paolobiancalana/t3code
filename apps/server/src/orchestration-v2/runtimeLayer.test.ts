@@ -5806,6 +5806,29 @@ it.layer(
         assert.deepEqual(result.structuredContent, retried);
         assert.equal(retried.assignment.outcome, "completed");
         assert.deepEqual(retried.assignment.result?.value, { ready: true });
+        const readCandidate = { action: "candidate", assignmentId } as const;
+        const missingCandidate = yield* readOnlyRpc[WS_METHODS.agentTeamsRead]({
+          managerThreadId,
+          request: readCandidate,
+        });
+        assert.deepEqual(missingCandidate, { candidate: null });
+        const publishCandidate = {
+          action: "publish_candidate",
+          assignmentId,
+          commitSha: "a".repeat(40),
+          expectedRevision: null,
+        } as const;
+        const readOnlyCandidate = yield* Effect.flip(writeRpc(publishCandidate));
+        assert(readOnlyCandidate._tag === "AgentTeamManagerError");
+        assert.equal(readOnlyCandidate.code, "invalid");
+        const foreignCandidate = yield* call(
+          "t3_agent_team_write",
+          publishCandidate,
+          foreignThreadId,
+        );
+        assert.isTrue(foreignCandidate.isError);
+        const candidateView = yield* call("t3_agent_team_read", readCandidate);
+        assert.deepEqual(candidateView.structuredContent, missingCandidate);
         for (const threadId of [workerThreadId, foreignThreadId]) {
           const refused = yield* call("t3_agent_team_read", readAssignment, threadId);
           assert.isTrue(refused.isError);

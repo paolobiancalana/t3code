@@ -5,11 +5,15 @@ import {
   type AgentAssignmentOutcome,
   AgentAssignmentSuspension,
   AgentAssignmentSuspensionId,
+  AgentCandidate,
+  AgentCandidateAttestation,
+  AgentCandidateVerdict,
   AgentTask,
   AgentTaskDelivery,
   AgentTaskId,
   ClaimAgentAssignment,
   CreateAgentTask,
+  PublishAgentCandidate,
   type RequestAgentAssignmentSuspension,
 } from "@t3tools/contracts/agentAssignment";
 import { AgentTeamId } from "@t3tools/contracts/agentProfile";
@@ -54,6 +58,12 @@ const rejections = {
   assignment_run_changed: "The requested run is no longer active for this assignment.",
   suspension_conflict: "The assignment already has a pending suspension request.",
   suspension_unavailable: "The manual suspension request is unavailable.",
+  candidate_unavailable: "The candidate requires a completed write assignment.",
+  candidate_changed: "The candidate revision has changed.",
+  candidate_evidence_invalid:
+    "The attestation requires an independent completed assignment for this candidate.",
+  candidate_attestation_recorded:
+    "This candidate revision already has an attestation for this role.",
   resource_conflict: "The assignment cannot be linked to these resources.",
   workspace_changed: "The thread is no longer in the workspace reserved for this assignment.",
   workspace_in_use: "The assignment workspace is still in use.",
@@ -81,6 +91,7 @@ const DELIVERY_MAX_BYTES = 16_384;
 const deliveryJson = Schema.fromJsonString(AgentTaskDelivery);
 const resultJson = Schema.fromJsonString(OrchestrationV2RunOutput);
 const equivalentDeliveries = Schema.toEquivalence(Schema.NullOr(AgentTaskDelivery));
+const decodeCandidateVerdict = Schema.decodeUnknownOption(AgentCandidateVerdict);
 
 export const WorkspacePlan = Schema.Struct({
   worktreePath: TrimmedNonEmptyString,
@@ -140,6 +151,19 @@ export class AgentAssignments extends Context.Service<
       readonly id: AgentAssignmentSuspensionId;
       readonly actor: string;
     }) => Effect.Effect<AgentAssignmentSuspension, AssignmentError>;
+    readonly getCandidate: (
+      taskId: AgentTaskId,
+      revision: number | null,
+    ) => Effect.Effect<Option.Option<AgentCandidate>, AssignmentError>;
+    readonly publishCandidate: (
+      input: PublishAgentCandidate,
+      actor: string,
+    ) => Effect.Effect<AgentCandidate, AssignmentError>;
+    readonly recordCandidateAttestation: (input: {
+      readonly assignmentId: AgentAssignmentId;
+      readonly candidateRevision: number;
+      readonly evidenceAssignmentId: AgentAssignmentId;
+    }) => Effect.Effect<AgentCandidateAttestation, AssignmentError>;
     readonly getLaunch: (
       id: AgentAssignmentId,
     ) => Effect.Effect<AgentAssignmentLaunch, AssignmentError>;
@@ -236,6 +260,43 @@ const make = Effect.gen(function* () {
       FROM agent_tasks WHERE id = ${id}
     `,
   });
+  const findCandidateRevision = SqlSchema.findOneOption({
+    Request: Schema.Struct({
+      taskId: AgentTaskId,
+      revision: PublishAgentCandidate.fields.expectedRevision,
+    }),
+    Result: AgentCandidate.mapFields(({ attestations: _attestations, ...fields }) => fields),
+    execute: ({ taskId, revision }) => sql`
+      SELECT task_id AS "taskId", revision, commit_sha AS "commitSha",
+        assignment_id AS "assignmentId", published_by AS "publishedBy", published_at AS "publishedAt"
+      FROM agent_candidate_revisions
+      WHERE task_id = ${taskId} ${revision === null ? sql`` : sql`AND revision = ${revision}`}
+      ORDER BY revision DESC LIMIT 1
+    `,
+  });
+  const findCandidateAttestations = SqlSchema.findAll({
+    Request: AgentCandidateVerdict.mapFields(({ taskId, revision }) => ({ taskId, revision })),
+    Result: AgentCandidateAttestation,
+    execute: ({ taskId, revision }) => sql`
+      SELECT proof.task_id AS "taskId", proof.revision, candidate.commit_sha AS "commitSha",
+        proof.kind, proof.verdict, proof.assignment_id AS "assignmentId", proof.agent_id AS "agentId",
+        proof.recorded_at AS "recordedAt"
+      FROM agent_candidate_attestations AS proof
+      JOIN agent_candidate_revisions AS candidate USING (task_id, revision)
+      WHERE proof.task_id = ${taskId} AND proof.revision = ${revision}
+      ORDER BY proof.kind
+    `,
+  });
+  const getCandidate = Effect.fn("AgentAssignments.getCandidate")(
+    function* (taskId: AgentTaskId, revision: number | null) {
+      const candidate = yield* findCandidateRevision({ taskId, revision });
+      if (Option.isNone(candidate)) return Option.none();
+      const attestations = yield* findCandidateAttestations(candidate.value);
+      return Option.some({ ...candidate.value, attestations });
+    },
+    NodeSqliteClient.readOnly,
+    Effect.mapError(assignmentError),
+  );
   const findWorkspace = SqlSchema.findOneOption({
     Request: AgentAssignmentId,
     Result: Schema.Struct({ plan: WorkspacePlanJson }),
@@ -767,6 +828,97 @@ const make = Effect.gen(function* () {
     }
   });
 
+  const publishCandidate = Effect.fn("AgentAssignments.publishCandidate")(
+    function* (input: PublishAgentCandidate, actor: string) {
+      const author = yield* requireAssignment(input.assignmentId);
+      const task = Option.getOrUndefined(yield* findTask(author.taskId));
+      if (task === undefined || task.writeRepository === null || author.outcome !== "completed") {
+        return yield* new AgentAssignmentRejected({ reason: "candidate_unavailable" });
+      }
+      const revision = (input.expectedRevision ?? 0) + 1;
+      const existing = Option.getOrUndefined(yield* getCandidate(task.id, revision));
+      if (existing?.assignmentId === input.assignmentId && existing.commitSha === input.commitSha) {
+        return existing;
+      }
+      const current = Option.getOrUndefined(
+        yield* findCandidateRevision({ taskId: task.id, revision: null }),
+      );
+      if ((current?.revision ?? null) !== input.expectedRevision) {
+        return yield* new AgentAssignmentRejected({ reason: "candidate_changed" });
+      }
+      const publishedAt = DateTime.formatIso(yield* DateTime.now);
+      yield* sql`
+        INSERT INTO agent_candidate_revisions
+          (task_id, revision, commit_sha, assignment_id, published_by, published_at)
+        VALUES (${task.id}, ${revision}, ${input.commitSha}, ${input.assignmentId}, ${actor}, ${publishedAt})
+      `;
+      return {
+        taskId: task.id,
+        revision,
+        commitSha: input.commitSha,
+        assignmentId: input.assignmentId,
+        publishedBy: actor,
+        publishedAt,
+        attestations: [],
+      };
+    },
+    sql.withTransaction,
+    Effect.mapError(assignmentError),
+  );
+
+  const recordCandidateAttestation = Effect.fn("AgentAssignments.recordCandidateAttestation")(
+    function* (input: {
+      readonly assignmentId: AgentAssignmentId;
+      readonly candidateRevision: number;
+      readonly evidenceAssignmentId: AgentAssignmentId;
+    }) {
+      const author = yield* requireAssignment(input.assignmentId);
+      const candidate = Option.getOrUndefined(yield* getCandidate(author.taskId, null));
+      if (candidate?.revision !== input.candidateRevision || candidate.assignmentId !== author.id) {
+        return yield* new AgentAssignmentRejected({ reason: "candidate_changed" });
+      }
+      const evidence = yield* requireAssignment(input.evidenceAssignmentId);
+      const task = Option.getOrUndefined(yield* findTask(evidence.taskId));
+      const authorTask = Option.getOrUndefined(yield* findTask(author.taskId));
+      if (
+        evidence.outcome !== "completed" ||
+        evidence.result === null ||
+        evidence.agentId === author.agentId ||
+        task === undefined ||
+        task.teamId !== authorTask?.teamId ||
+        task.writeRepository !== null ||
+        task.delivery === null
+      ) {
+        return yield* new AgentAssignmentRejected({ reason: "candidate_evidence_invalid" });
+      }
+      const verdict = Option.getOrUndefined(decodeCandidateVerdict(evidence.result.value));
+      if (
+        verdict?.taskId !== candidate.taskId ||
+        verdict.revision !== candidate.revision ||
+        verdict.commitSha !== candidate.commitSha
+      ) {
+        return yield* new AgentAssignmentRejected({ reason: "candidate_evidence_invalid" });
+      }
+      const slot = candidate.attestations.find((attestation) => attestation.kind === verdict.kind);
+      if (slot?.assignmentId === evidence.id) return slot;
+      if (candidate.attestations.some((attestation) => attestation.agentId === evidence.agentId)) {
+        return yield* new AgentAssignmentRejected({ reason: "candidate_evidence_invalid" });
+      }
+      if (slot)
+        return yield* new AgentAssignmentRejected({ reason: "candidate_attestation_recorded" });
+      const recordedAt = DateTime.formatIso(yield* DateTime.now);
+      yield* sql`
+        INSERT INTO agent_candidate_attestations
+          (task_id, revision, kind, verdict, assignment_id, agent_id, recorded_at)
+        VALUES (${candidate.taskId}, ${candidate.revision}, ${verdict.kind}, ${verdict.verdict},
+          ${evidence.id}, ${evidence.agentId}, ${recordedAt})
+      `;
+      return { ...verdict, assignmentId: evidence.id, agentId: evidence.agentId, recordedAt };
+    },
+    sql.withTransaction,
+    Effect.mapError(assignmentError),
+  );
+
   return AgentAssignments.of({
     createTask,
     getTask: Effect.fn("AgentAssignments.getTask")(
@@ -787,6 +939,9 @@ const make = Effect.gen(function* () {
     ),
     requestSuspension,
     withdrawManualSuspension,
+    getCandidate,
+    publishCandidate,
+    recordCandidateAttestation,
     getLaunch,
     getWorkspacePreparation,
     reserveWorkspace,
