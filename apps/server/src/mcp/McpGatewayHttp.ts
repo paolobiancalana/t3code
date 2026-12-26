@@ -14,6 +14,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
+import * as AgentRegistry from "../agentTeams/AgentRegistry.ts";
 import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { requestUrl } from "../requestUrl.ts";
@@ -87,6 +88,7 @@ const isHandshake = (body: Uint8Array) => {
 const makeHandler = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const registry = yield* McpSessionRegistry.McpSessionRegistry;
+  const agentRegistry = yield* Effect.serviceOption(AgentRegistry.AgentRegistry);
   const gateway = yield* McpGateway.McpGateway;
   const oauth = yield* McpClientOAuth.McpClientOAuth;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -98,6 +100,8 @@ const makeHandler = Effect.gen(function* () {
    */
   const stillAllowed = Effect.fn("McpGatewayHttp.stillAllowed")(
     function* (threadId: ThreadId, upstream: Parameters<typeof gatewayStillAllows>[2]) {
+      const grants = yield* AgentRegistry.readThreadToolGrants(agentRegistry, threadId);
+      if (grants?.teamMcpServers.includes(upstream.name) === false) return false;
       return gatewayStillAllows(
         yield* settings.getSettings,
         yield* projections.getThreadShell(threadId),

@@ -204,6 +204,7 @@ import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
 import * as PrivateNetworkListener from "./environment/PrivateNetworkListener.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
+import * as AgentRegistry from "./agentTeams/AgentRegistry.ts";
 import * as AuthHttp from "./auth/http.ts";
 import * as ReplayMarkers from "./auth/replayMarkers.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
@@ -1066,6 +1067,7 @@ const layerMakeRoutes = Layer.mergeAll(
     SpeechSynthesisStreams.speechSynthesisAudioRouteLayer,
   ),
   McpGatewayHttp.layer.pipe(
+    Layer.provide(AgentRegistry.layer),
     Layer.provide(
       Layer.mergeAll(
         ProjectionStoreV2.layer,
@@ -1078,6 +1080,7 @@ const layerMakeRoutes = Layer.mergeAll(
     ),
   ),
   McpHttpServer.layer.pipe(
+    Layer.provide(AgentRegistry.layer),
     Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
     Layer.provide(McpOAuth.layerMcpClientAuthenticator),
     Layer.provide(ProjectionStoreV2.layer),

@@ -91,6 +91,14 @@ describe("listAgentTools", () => {
 });
 
 describe("resolveAgentTools", () => {
+  it("intersects an agent's server grants with the effective thread configuration", () => {
+    const grants = ["docs", "github", "missing", "tracker"];
+    const threadOverrides = { mcpServers: { docs: false } };
+    const resolved = resolveAgentTools(settings, projectId, threadOverrides, grants);
+    expect(resolved.servers.map(({ name }) => name)).toEqual(["tracker"]);
+    expect(resolveAgentTools(settings, projectId, threadOverrides, []).servers).toEqual([]);
+  });
+
   it("turns off only the agents' own servers, never one T3 gives them", () => {
     const off = { ...settings, disabledAgentMcpServers: ["figma", "docs", "tracker", "figma"] };
     const tools = resolveAgentTools(off, projectId);

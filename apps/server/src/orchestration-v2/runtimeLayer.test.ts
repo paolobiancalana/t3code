@@ -5423,6 +5423,12 @@ it.layer(
         const agentId = TeamAgentId.make("agent-profile-delivery");
         const profile: AgentProfile = {
           instructions: "Follow the initial review criteria.",
+          projectContext: {
+            reference: "project-guide",
+            revision: "1",
+            text: "Review behavior first.",
+          },
+          teamContext: { reference: "team-guide", revision: "1" },
           instructionRequirement: "application",
           modelSelection,
           humanChannel: "manager",
@@ -5542,7 +5548,20 @@ it.layer(
         assert.equal(openSession.mock.calls.length, 0);
         yield* registry.reviseProfile({ agentId, expectedRevision: 1, profile }, "owner");
         assert.equal(yield* send("Initial turn"), "completed");
-        const revised = { ...profile, instructions: "Use the revised review criteria." };
+        const revised = {
+          ...profile,
+          instructions: "Use the revised review criteria.",
+          projectContext: {
+            reference: "project-guide",
+            revision: "2",
+            text: "Review regressions.",
+          },
+          teamContext: {
+            reference: "team-guide",
+            revision: "2",
+            text: "Return concrete evidence.",
+          },
+        };
         yield* registry.reviseProfile({ agentId, expectedRevision: 2, profile: revised }, "owner");
         assert.equal(yield* send("Follow-up turn"), "completed");
         assert.equal(yield* send("Turn after clear", modelSelection, true), "completed");
@@ -5664,12 +5683,11 @@ it.layer(
         assert.deepEqual(
           turns.map((turn) => turn.agentProfileInstructions?.text),
           [
-            profile.instructions,
-            profile.instructions,
-            revised.instructions,
-            next.instructions,
-            revised.instructions,
-            next.instructions,
+            ...Array(2).fill(`${profile.instructions}\n\nProject context:\nReview behavior first.`),
+            ...[revised, next, revised, next].map(
+              ({ instructions }) =>
+                `${instructions}\n\nProject context:\nReview regressions.\n\nTeam context:\nReturn concrete evidence.`,
+            ),
           ],
         );
         assert.equal(turns[0]?.providerThreadId, turns[1]?.providerThreadId);

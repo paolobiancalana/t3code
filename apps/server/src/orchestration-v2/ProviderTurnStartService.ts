@@ -1746,7 +1746,7 @@ export const layer: Layer.Layer<
         agentProfile === undefined
           ? null
           : {
-              text: agentProfile.revision.profile.instructions,
+              text: AgentRegistry.renderProfileInstructions(agentProfile.revision.profile),
               requirement: agentProfile.revision.profile.instructionRequirement,
             };
       const existingSessionProjection = projection.providerSessions.find(

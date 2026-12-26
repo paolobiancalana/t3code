@@ -29,13 +29,14 @@ export function resolveAgentTools(
   settings: ServerSettings,
   projectId: ProjectId | null,
   threadOverrides?: ThreadToolOverrides,
+  allowedServers?: ReadonlyArray<string>,
 ): McpProviderSessionTools {
   const effective = applyThreadToolOverrides(
     resolveProjectSettings(settings, projectId).settings,
     threadOverrides,
   );
   const servers: ResolvedMcpServer[] = Object.entries(effective.mcpServers)
-    .filter(([, server]) => server.enabled)
+    .filter(([name, server]) => server.enabled && allowedServers?.includes(name) !== false)
     .map(([name, { transport }]) => ({
       name,
       transport,

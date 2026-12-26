@@ -2,6 +2,7 @@ import { expect, it } from "@effect/vitest";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { AgentTeamId, TeamAgentId, type AgentProfile } from "@t3tools/contracts/agentProfile";
 import { EnvironmentId, EventId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { DeviceId } from "@t3tools/contracts/device";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
@@ -33,9 +34,11 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
 import * as NetAddress from "effect/net/NetAddress";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as AssetSigner from "../assets/AssetSigner.ts";
+import * as AgentRegistry from "../agentTeams/AgentRegistry.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as McpOAuth from "../auth/McpOAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -1882,6 +1885,41 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       const deferringToken = yield* issueFor("deferringToken");
       const proxyToken = yield* issueFor("proxyToken");
       const otherToken = yield* issueFor("otherToken");
+      const scopedToken = yield* issueFor("scopedToken");
+      const supportContext = yield* Layer.build(
+        AgentRegistry.layer.pipe(Layer.provideMerge(makeLayerMcpSupport("t3-mcp-proxy-test-"))),
+      );
+      const agents = Context.get(supportContext, AgentRegistry.AgentRegistry);
+      const sql = Context.get(supportContext, SqlClient.SqlClient);
+      const projectId = ProjectId.make("agent-grants-project");
+      const agentThreadId = ThreadId.make("thread-scopedToken");
+      const teamId = AgentTeamId.make("agent-grants-team");
+      const agentId = TeamAgentId.make("agent-grants-agent");
+      const profile: AgentProfile = {
+        instructions: "Schedule the review.",
+        instructionRequirement: "application",
+        modelSelection: { instanceId: ProviderInstanceId.make("copilot"), model: "test-model" },
+        humanChannel: "manager",
+        outputMode: "text",
+        nativeTools: ["schedule_task", "tool_search", "tool_call"],
+        teamMcpServers: [],
+      };
+      yield* sql`
+        INSERT INTO projection_projects
+          (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+        VALUES (${projectId}, 'Agent grants', '/work/grants', '[]', '2026-01-01', '2026-01-01')
+      `;
+      yield* seedThread(
+        Context.get(supportContext, EventSink.EventSinkV2),
+        agentThreadId,
+        projectId,
+      );
+      yield* agents.createTeam({ id: teamId, projectId, name: "Agent grants" });
+      yield* agents.createAgent(
+        { id: agentId, teamId, name: "Scheduler", managerId: null, profile },
+        "owner",
+      );
+      yield* agents.adoptThread(agentId, agentThreadId);
       const tool = (name: string, description: string) =>
         Tool.make(name, {
           description,
@@ -1975,7 +2013,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       ).pipe(
         Layer.provide(layerDevice),
         Layer.provide(layerLiveThreadShell),
-        Layer.provide(makeLayerMcpSupport("t3-mcp-proxy-test-")),
+        Layer.provide(Layer.succeedContext(supportContext)),
         Layer.provide(Layer.succeedContext(registryContext)),
       );
       yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
@@ -2068,7 +2106,25 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         "schedule_task",
         "small_budget_tool",
       ]);
-      // Unlisted tools stay callable.
+      const scoped = yield* session(scopedToken, "deferred-proxy");
+      expect(yield* scoped.listed).toEqual(["schedule_task", "tool_call", "tool_search"]);
+      expect((yield* scoped.call("schedule_task", {})).result?.structuredContent).toEqual({
+        ok: true,
+      });
+      expect((yield* scoped.call("preview_open", {})).error).toBeDefined();
+      expect(
+        (yield* scoped.call("tool_call", { name: "preview_open", arguments: {} })).error,
+      ).toBeDefined();
+      expect(
+        (yield* scoped.call("tool_search", { query: "browser" })).result?.structuredContent,
+      ).toEqual({ tools: [] });
+      yield* agents.reviseProfile(
+        { agentId, expectedRevision: 1, profile: { ...profile, nativeTools: [] } },
+        "owner",
+      );
+      expect(yield* scoped.listed).toEqual([]);
+      expect((yield* scoped.call("schedule_task", {})).error).toBeDefined();
+      // Unlisted tools stay callable for threads without an agent profile.
       expect((yield* deferring.call("schedule_task", {})).result?.structuredContent).toEqual({
         ok: true,
       });

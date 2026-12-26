@@ -70,6 +70,7 @@ import {
   type McpProviderSessionTools,
 } from "@t3tools/provider-core/server/mcpSession";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as AgentRegistry from "../agentTeams/AgentRegistry.ts";
 import * as CommandRelay from "../mcp/CommandRelay.ts";
 import * as McpGateway from "../mcp/McpGateway.ts";
 import { agentTools, resolveAgentTools } from "../mcp/resolveAgentTools.ts";
@@ -582,6 +583,7 @@ export const layerWithOptions = (
       /** Unreadable settings must preserve explicit browser-access opt-outs. */
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
+      const agentRegistry = yield* Effect.serviceOption(AgentRegistry.AgentRegistry);
       const spawner = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
       const withEnvironmentReferences = Effect.fn(
         "ProviderSessionManagerV2.withEnvironmentReferences",
@@ -674,9 +676,15 @@ export const layerWithOptions = (
             const settings = yield* serverSettings.value.getSettings;
             settingsRead = settings;
             const thread = yield* projectionStore.getThread(threadId);
+            const grants = yield* AgentRegistry.readThreadToolGrants(agentRegistry, threadId);
             const mcp = {
               mcpProject: mcpProjectFor(settings, thread),
-              tools: resolveAgentTools(settings, thread.projectId, thread.toolOverrides),
+              tools: resolveAgentTools(
+                settings,
+                thread.projectId,
+                thread.toolOverrides,
+                grants?.teamMcpServers,
+              ),
             };
             const entries = Object.values(settings.projectSettingsOverrides);
             const browserOverridden = entries.some(
@@ -887,7 +895,13 @@ export const layerWithOptions = (
               Effect.orElseSucceed(() => undefined),
             );
             if (!mcpGatewayEnabled || settings === undefined) return session;
-            const configured = resolveAgentTools(settings, thread.projectId, thread.toolOverrides);
+            const grants = yield* AgentRegistry.readThreadToolGrants(agentRegistry, threadId);
+            const configured = resolveAgentTools(
+              settings,
+              thread.projectId,
+              thread.toolOverrides,
+              grants?.teamMcpServers,
+            );
             // Compare before shell expansion and OAuth routing so unchanged turns do neither.
             if (configured.fingerprint === fingerprint) return session;
             const tools = yield* withEnvironmentReferences(threadId, configured);

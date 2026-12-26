@@ -52,7 +52,10 @@ export class McpToolExposure extends Context.Service<
     readonly search: (
       providerSessionId: string,
       query: string,
-      options?: { readonly mode?: McpToolExposureMode | undefined },
+      options?: {
+        readonly mode?: McpToolExposureMode | undefined;
+        readonly allowedTools?: ReadonlySet<string> | undefined;
+      },
     ) => Effect.Effect<ToolSearchResult>;
     readonly isListed: (
       providerSessionId: string,
@@ -129,6 +132,7 @@ export const make = (
           (tool) =>
             tool.name !== TOOL_SEARCH &&
             tool.name !== TOOL_CALL &&
+            options?.allowedTools?.has(tool.name) !== false &&
             (tool.isEnabled === undefined || tool.isEnabled()),
         )
         .map((tool) => ({

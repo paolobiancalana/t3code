@@ -143,6 +143,29 @@ it.effect("protects the team tree and only adopts an unclaimed idle thread in th
     yield* sql`UPDATE orchestration_v2_projection_runtime_requests SET status = 'resolved' WHERE runtime_request_id = 'open-request'`;
     assert.equal((yield* registry.adoptThread(agentId, threadId)).threadId, threadId);
     assert.equal((yield* registry.adoptThread(agentId, threadId)).threadId, threadId);
+    assert.deepEqual(yield* registry.getThreadToolGrants(threadId), {
+      nativeTools: ["t3_submit_output"],
+      teamMcpServers: [],
+    });
+    assert.isUndefined(yield* registry.getThreadToolGrants(otherThreadId));
+    yield* registry.reviseProfile(
+      {
+        agentId,
+        expectedRevision: 1,
+        profile: { ...profile, nativeTools: [], teamMcpServers: ["project-docs"] },
+      },
+      "owner",
+    );
+    assert.deepEqual(yield* registry.getThreadToolGrants(threadId), {
+      nativeTools: [],
+      teamMcpServers: ["project-docs"],
+    });
+    yield* sql`UPDATE orchestration_v2_projection_threads SET archived_at = '2026-01-02' WHERE thread_id = ${threadId}`;
+    assert.deepEqual(yield* registry.getThreadToolGrants(threadId), {
+      nativeTools: [],
+      teamMcpServers: [],
+    });
+    yield* sql`UPDATE orchestration_v2_projection_threads SET archived_at = NULL WHERE thread_id = ${threadId}`;
     assert.deepEqual(
       yield* Effect.flip(registry.adoptThread(memberId, threadId)),
       new AgentRegistry.AgentRegistryRejected({ reason: "thread_bound" }),

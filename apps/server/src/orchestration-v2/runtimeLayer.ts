@@ -158,6 +158,7 @@ const layerProviderSessionManagerProvided = ProviderSessionManager.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       AgentPullRequestEnds.layer,
+      AgentRegistry.layer,
       layerEventSink,
       IdAllocator.layer,
       layerProviderEventIngestorProvided,

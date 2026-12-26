@@ -185,6 +185,7 @@ export interface McpInvocationScope {
   readonly forge?: boolean;
   /** Set from `t3-tool-exposure` when an ACP client defers optional T3 MCP tools. */
   readonly toolExposure?: McpToolExposureMode | undefined;
+  readonly agentNativeTools?: ReadonlySet<string> | undefined;
 }
 
 /** The thread whose agent is calling: one here, or a linked environment's calling through its link. */

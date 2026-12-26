@@ -91,6 +91,16 @@ const RevisionRow = Schema.Struct({ ...AgentProfileRevision.fields, profile: Pro
 
 type RegistryError = AgentRegistryRejected | AgentRegistryStorageError;
 type ActorId = typeof TrimmedNonEmptyString.Type;
+export type AgentToolGrants = Pick<AgentProfile, "nativeTools" | "teamMcpServers">;
+
+const noToolGrants: AgentToolGrants = { nativeTools: [], teamMcpServers: [] };
+
+export const renderProfileInstructions = (profile: AgentProfile): string =>
+  [
+    profile.instructions,
+    ...(profile.projectContext?.text ? [`Project context:\n${profile.projectContext.text}`] : []),
+    ...(profile.teamContext?.text ? [`Team context:\n${profile.teamContext.text}`] : []),
+  ].join("\n\n");
 
 export class AgentRegistry extends Context.Service<
   AgentRegistry,
@@ -124,6 +134,9 @@ export class AgentRegistry extends Context.Service<
     readonly pinProviderThreadProfile: (
       input: PinProviderThreadProfileInput,
     ) => Effect.Effect<void, RegistryError>;
+    readonly getThreadToolGrants: (
+      threadId: ThreadId,
+    ) => Effect.Effect<AgentToolGrants | undefined, AgentRegistryStorageError>;
     readonly hasThreadBinding: (
       threadId: ThreadId,
     ) => Effect.Effect<boolean, AgentRegistryStorageError>;
@@ -194,6 +207,23 @@ const make = Effect.gen(function* () {
         AND project.project_id = thread.project_id
         AND thread.archived_at IS NULL AND thread.deleted_at IS NULL AND agent.retired_at IS NULL
       WHERE agent.id IS NOT NULL OR pinned.agent_id IS NOT NULL
+    `,
+  });
+
+  const findThreadToolProfile = SqlSchema.findOneOption({
+    Request: ThreadId,
+    Result: Schema.Struct({ profile: Schema.NullOr(ProfileJson) }),
+    execute: (threadId) => sql`
+      SELECT saved.profile_json AS profile
+      FROM team_agents AS agent
+      LEFT JOIN agent_teams AS team ON team.id = agent.team_id
+      LEFT JOIN projection_projects AS project ON project.project_id = team.project_id AND project.deleted_at IS NULL
+      LEFT JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = agent.thread_id
+      LEFT JOIN agent_profile_revisions AS saved
+        ON saved.agent_id = agent.id AND saved.revision = agent.current_revision
+        AND project.project_id = thread.project_id
+        AND thread.archived_at IS NULL AND thread.deleted_at IS NULL AND agent.retired_at IS NULL
+      WHERE agent.thread_id = ${threadId}
     `,
   });
 
@@ -449,6 +479,14 @@ const make = Effect.gen(function* () {
     releaseThread,
     resolveProviderThreadProfile,
     pinProviderThreadProfile,
+    getThreadToolGrants: Effect.fn("AgentRegistry.getThreadToolGrants")(function* (threadId) {
+      const row = yield* NodeSqliteClient.readOnly(findThreadToolProfile(threadId));
+      if (Option.isNone(row)) return undefined;
+      const profile = row.value.profile;
+      return profile === null
+        ? noToolGrants
+        : { nativeTools: profile.nativeTools, teamMcpServers: profile.teamMcpServers };
+    }, Effect.mapError(storageError)),
     hasThreadBinding: Effect.fn("AgentRegistry.hasThreadBinding")(function* (threadId) {
       const rows = yield* sql`SELECT 1 FROM team_agents WHERE thread_id = ${threadId}`;
       return rows.length > 0;
@@ -457,3 +495,14 @@ const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(AgentRegistry, make);
+
+export const readThreadToolGrants = (
+  registry: Option.Option<AgentRegistry["Service"]>,
+  threadId: ThreadId,
+) =>
+  Option.isSome(registry)
+    ? registry.value.getThreadToolGrants(threadId).pipe(
+        Effect.tapError((cause) => Effect.logWarning("Could not read agent tool grants", cause)),
+        Effect.orElseSucceed(() => noToolGrants),
+      )
+    : Effect.undefined;

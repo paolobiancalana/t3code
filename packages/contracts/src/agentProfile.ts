@@ -36,6 +36,7 @@ export type TeamAgent = typeof TeamAgent.Type;
 const ContextRevision = Schema.Struct({
   reference: TrimmedNonEmptyString,
   revision: TrimmedNonEmptyString,
+  text: Schema.optionalKey(TrimmedNonEmptyString),
 });
 
 export const AgentProfile = Schema.Struct({
