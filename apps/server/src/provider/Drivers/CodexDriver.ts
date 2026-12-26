@@ -29,6 +29,7 @@ import * as ServerConfig from "../../config.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { makeLazyProviderAdapter } from "@t3tools/provider-core/server/lazyAdapter";
+import { CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES } from "../CodexDeveloperInstructions.ts";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import {
   codexViewedIdlePolicy,
@@ -308,6 +309,8 @@ export const CodexDriver: ProviderDriver<
       getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
       planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
       hasNeedsOwnTurn: true,
+      agentProfileInstructionChannel: "application",
+      agentProfileInstructionByteLimit: CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
       loadModule: () => import("../../orchestration-v2/Adapters/CodexAdapter.ts"),
       create: ({ createCodexAdapter }) =>
         createCodexAdapter(

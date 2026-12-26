@@ -1208,6 +1208,7 @@ export const AntigravityDriver: ProviderDriver<
       instanceId,
       driver: DRIVER,
       checksVersionAtHandshake: true,
+      agentProfileInstructionChannel: "negotiated-session-system",
       getCapabilities: () =>
         supportsNativeGoals.pipe(
           Effect.map((nativeGoals) => ({

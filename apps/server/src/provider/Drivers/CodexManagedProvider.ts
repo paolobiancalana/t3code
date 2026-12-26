@@ -23,6 +23,7 @@ import { makeCodexManagedRuntime } from "../CodexManagedRuntime.ts";
 import { CodexInstallationError, type CodexExecutable } from "../CodexInstallation.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import { makeLazyProviderAdapter } from "@t3tools/provider-core/server/lazyAdapter";
+import { CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES } from "../CodexDeveloperInstructions.ts";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import {
   codexViewedIdlePolicy,
@@ -354,6 +355,8 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
     planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
     hasNeedsOwnTurn: true,
+    agentProfileInstructionChannel: "application",
+    agentProfileInstructionByteLimit: CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
     loadModule: () => import("../../orchestration-v2/Adapters/CodexAdapter.ts"),
     create: ({ createCodexAdapter }) =>
       createCodexAdapter(input, {

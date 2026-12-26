@@ -151,6 +151,8 @@ it.effect("shares a pending preload with a send, retries failed loads, and clean
       instanceId: INSTANCE_ID,
       driver: DRIVER,
       hasNeedsOwnTurn: true,
+      agentProfileInstructionChannel: "application",
+      agentProfileInstructionByteLimit: 4_000,
       getCapabilities: () => Effect.succeed(CAPABILITIES),
       planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
       loadModule: () => (++imports === 1 ? coldImport.promise : Promise.resolve()),
@@ -187,6 +189,8 @@ it.effect("shares a pending preload with a send, retries failed loads, and clean
     );
 
     assert.deepStrictEqual(yield* adapter.getCapabilities(), CAPABILITIES);
+    assert.strictEqual(adapter.agentProfileInstructionChannel, "application");
+    assert.strictEqual(adapter.agentProfileInstructionByteLimit, 4_000);
     assert.deepStrictEqual(
       yield* adapter.planSelectionTransition({
         current: OPEN_INPUT.modelSelection,

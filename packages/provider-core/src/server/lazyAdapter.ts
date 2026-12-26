@@ -59,6 +59,8 @@ export interface LazyProviderAdapterOptions<Module, E, R> {
     input: ProviderSelectionTransitionInput,
   ) => Effect.Effect<ProviderSelectionTransitionPlan, ProviderAdapterError>;
   readonly hasNeedsOwnTurn?: boolean;
+  readonly agentProfileInstructionChannel?: ProviderAdapter["Service"]["agentProfileInstructionChannel"];
+  readonly agentProfileInstructionByteLimit?: number;
   readonly loadModule: () => Promise<Module>;
   readonly create: (
     module: Module,
@@ -128,6 +130,12 @@ export const makeLazyProviderAdapter = Effect.fn("ProviderAdapter.makeLazy")(fun
     ...(options.viewedIdlePolicy && { viewedIdlePolicy: options.viewedIdlePolicy }),
     ...(options.requiresInstallationWhileRunning && { requiresInstallationWhileRunning: true }),
     ...(options.retired === undefined ? {} : { retired: options.retired }),
+    ...(options.agentProfileInstructionChannel === undefined
+      ? {}
+      : { agentProfileInstructionChannel: options.agentProfileInstructionChannel }),
+    ...(options.agentProfileInstructionByteLimit === undefined
+      ? {}
+      : { agentProfileInstructionByteLimit: options.agentProfileInstructionByteLimit }),
     // Once loaded, the adapter is authoritative: it can learn capabilities from the live runtime.
     getCapabilities: Effect.fn("ProviderAdapter.lazyGetCapabilities")(function* () {
       if (loaded !== undefined) return yield* loaded.getCapabilities();
