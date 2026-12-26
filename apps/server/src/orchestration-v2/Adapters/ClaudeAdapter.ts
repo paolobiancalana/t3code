@@ -3091,6 +3091,7 @@ export function makeClaudeQueryOptions(input: {
    */
   readonly claudeInChrome?: boolean;
   readonly agentProfileInstructions?: ProviderAdapter.ProviderAdapterProfileInstructions;
+  readonly outputSchema?: ProviderAdapter.ProviderAdapterTurnInput["outputSchema"];
 }): ClaudeAgentSdkQueryOptions {
   const compiledSelection = compileClaudeModelSelection(input.modelSelection, input.modelCatalog);
   const {
@@ -3190,6 +3191,9 @@ export function makeClaudeQueryOptions(input: {
   const agentFeedback = input.mcpServers === undefined ? "off" : (input.agentFeedback ?? "off");
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
+    ...(input.outputSchema === undefined
+      ? {}
+      : { outputFormat: { type: "json_schema", schema: input.outputSchema } }),
     // T3 names threads; a supplied title skips Claude's redundant naming request.
     ...(input.title === undefined ? {} : { title: input.title }),
     tools: claudeAgentSdkQueryToolsForSdk(selectedTools),
@@ -3686,6 +3690,83 @@ const decodeClaudeAbsorbedSteer = Schema.decodeUnknownOption(
     }),
   ),
 );
+
+const encodeClaudeStructuredOutput = Schema.encodeUnknownOption(
+  Schema.fromJsonString(Schema.Unknown),
+);
+
+const decodeClaudeStructuredOutputEntry = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      type: Schema.String,
+      uuid: Schema.String,
+      parentUuid: Schema.optional(Schema.NullOr(Schema.String)),
+      attachment: Schema.optional(Schema.Struct({ type: Schema.String })),
+      message: Schema.optional(
+        Schema.Struct({
+          content: Schema.Array(
+            Schema.Struct({
+              type: Schema.String,
+              name: Schema.optional(Schema.String),
+              id: Schema.optional(Schema.String),
+              tool_use_id: Schema.optional(Schema.String),
+              is_error: Schema.optional(Schema.Boolean),
+            }),
+          ),
+        }),
+      ),
+    }),
+  ),
+);
+
+const findClaudeStructuredOutputCursor = (lines: ReadonlyArray<string>, assistantUuid: string) => {
+  let toolUseId: string | undefined;
+  let attachmentUuid: string | undefined;
+  let carrierUuid: string | undefined;
+  for (const line of lines) {
+    if (
+      !line.includes(assistantUuid) &&
+      (attachmentUuid === undefined || !line.includes(attachmentUuid)) &&
+      (carrierUuid === undefined || !line.includes(carrierUuid))
+    ) {
+      continue;
+    }
+    const decoded = decodeClaudeStructuredOutputEntry(line);
+    if (Option.isNone(decoded)) continue;
+    const entry = decoded.value;
+    if (entry.type === "assistant" && entry.uuid === assistantUuid) {
+      toolUseId = entry.message?.content.find(
+        (block) => block.type === "tool_use" && block.name === "StructuredOutput",
+      )?.id;
+    }
+    if (toolUseId === undefined) continue;
+    // Claude may record the attachment and the tool result as siblings, in either order.
+    if (
+      entry.type === "attachment" &&
+      entry.attachment?.type === "structured_output" &&
+      (entry.parentUuid === assistantUuid ||
+        (carrierUuid !== undefined && entry.parentUuid === carrierUuid))
+    ) {
+      attachmentUuid = entry.uuid;
+    } else if (
+      entry.type === "user" &&
+      (entry.parentUuid === assistantUuid ||
+        (attachmentUuid !== undefined && entry.parentUuid === attachmentUuid)) &&
+      entry.message?.content.some(
+        (block) =>
+          block.type === "tool_result" &&
+          block.tool_use_id === toolUseId &&
+          block.is_error !== true,
+      )
+    ) {
+      carrierUuid = entry.uuid;
+    } else {
+      continue;
+    }
+    if (attachmentUuid !== undefined && carrierUuid !== undefined) return entry.uuid;
+  }
+  return null;
+};
 
 const isClaudeConversationLine = (line: string): boolean =>
   Option.match(decodeClaudeTranscriptLine(line), {
@@ -4712,6 +4793,7 @@ export function claudeEffectiveQueryPolicyKey(
     readonly sdkSettings?: ClaudeSdkSettings;
     /** Identifies the workspace variables: a process keeps the ones it started with. */
     readonly environmentKey?: string;
+    readonly outputSchema?: ProviderAdapter.ProviderAdapterTurnInput["outputSchema"];
   },
   // Folders are fixed when a query starts, so a changed list needs a new one.
   workspace?: ProviderAdapter.ProviderAdapterRuntimePolicy["workspace"],
@@ -4728,6 +4810,8 @@ export function claudeEffectiveQueryPolicyKey(
     mcpServers: mcpOverrides.mcpServers,
     // Skill switches load at process start, so a change reopens the query.
     sdkSettings: mcpOverrides.sdkSettings,
+    // Output format is an SDK startup option and applies to every prompt in the process.
+    outputSchema: mcpOverrides.outputSchema,
   });
 }
 
@@ -12292,6 +12376,23 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
           const threadDisposition = input.threadDisposition ?? "reusable";
           const promptDropped = input.status !== "completed" && input.promptDropped === true;
+          const result = input.result;
+          const structuredOutputText =
+            input.status === "completed" &&
+            input.context.input.outputSchema !== undefined &&
+            result?.subtype === "success" &&
+            !result.is_error &&
+            !isClaudeTaskNotificationOriginResult(result) &&
+            (result.terminal_reason === undefined || result.terminal_reason === "completed") &&
+            result.structured_output !== undefined
+              ? Option.getOrUndefined(encodeClaudeStructuredOutput(result.structured_output))
+              : undefined;
+          if (structuredOutputText !== undefined && input.context.nativeMessageCursor !== null) {
+            input.context.nativeMessageCursor = yield* structuredOutputCursor(
+              input.context.nativeThreadId,
+              input.context.nativeMessageCursor,
+            );
+          }
           const terminalEvent: ProviderAdapter.ProviderAdapterEvent =
             input.status === "failed"
               ? {
@@ -12328,6 +12429,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   status: input.status,
                   failure: null,
                   threadDisposition,
+                  ...(structuredOutputText === undefined ? {} : { structuredOutputText }),
                   ...(promptDropped ? { promptDropped: true as const } : {}),
                 };
           yield* Effect.all(
@@ -16598,6 +16700,28 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             }),
           );
 
+        // A stalled mount must not hold turn settlement open while a transcript read unwinds.
+        const boundTranscriptLookup = <A, E, R>(lookup: Effect.Effect<A, E, R>) =>
+          lookup.pipe(
+            Effect.forkDetach,
+            Effect.flatMap((read) =>
+              Fiber.join(read).pipe(
+                Effect.onInterrupt(() => Effect.asVoid(Effect.forkDetach(Fiber.interrupt(read)))),
+                Effect.timeout("500 millis"),
+              ),
+            ),
+          );
+
+        const structuredOutputCursor = Effect.fnUntraced(
+          function* (nativeThreadId: string, assistantUuid: string) {
+            const transcriptPath = yield* locateClaudeTranscript(nativeThreadId);
+            if (transcriptPath === undefined) return null;
+            const { lines } = yield* readTail(transcriptPath, CLAUDE_TRANSCRIPT_TAIL_BYTES);
+            return findClaudeStructuredOutputCursor(lines, assistantUuid);
+          },
+          (lookup) => boundTranscriptLookup(lookup).pipe(Effect.orElseSucceed(() => null)),
+        );
+
         const recordedSteersAtStop = Effect.fnUntraced(
           function* (nativeThreadId: string) {
             const transcriptPath = yield* locateClaudeTranscript(nativeThreadId);
@@ -16611,19 +16735,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             }
             return recorded;
           },
-          // Opening a file can be uninterruptible. Bound the join, not the I/O cleanup,
-          // so a stalled mount cannot hold Stop or the next turn open.
-          (lookup) =>
-            lookup.pipe(
-              Effect.forkDetach,
-              Effect.flatMap((read) =>
-                Fiber.join(read).pipe(
-                  Effect.onInterrupt(() => Effect.asVoid(Effect.forkDetach(Fiber.interrupt(read)))),
-                  Effect.timeout("500 millis"),
-                ),
-              ),
-              Effect.orElseSucceed(() => []),
-            ),
+          (lookup) => boundTranscriptLookup(lookup).pipe(Effect.orElseSucceed(() => [])),
         );
 
         // A failed read keeps the process: replacing it is only right when the file proves a miss.
@@ -16762,11 +16874,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           );
           const openedQueryPolicyKey = claudeEffectiveQueryPolicyKey(
             queryPolicy,
-            { ...mcpOverrides, environmentKey },
+            { ...mcpOverrides, environmentKey, outputSchema: turnInput.outputSchema },
             turnInput.runtimePolicy.workspace,
           );
           const backgroundWorkPolicyKey = claudeEffectiveQueryPolicyKey(queryPolicy, {
             ...mcpOverrides,
+            outputSchema: turnInput.outputSchema,
             environmentKey: ProviderAdapter.runtimePolicyEnvironmentAccountKey(
               turnInput.runtimePolicy,
             ),
@@ -17097,6 +17210,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
             claudeInChrome,
+            outputSchema: turnInput.outputSchema,
             ...(turnInput.agentProfileInstructions === undefined
               ? {}
               : { agentProfileInstructions: turnInput.agentProfileInstructions }),
@@ -18647,6 +18761,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             onElicitation: _onElicitation,
             hooks: _hooks,
             effort: _effort,
+            outputFormat: _outputFormat,
             ...shared
           } = live.options;
           const query = yield* Effect.acquireRelease(

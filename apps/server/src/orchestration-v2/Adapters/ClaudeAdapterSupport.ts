@@ -79,6 +79,7 @@ export const ClaudeProviderCapabilities = {
     activeSteeringDuringCompaction: true,
     supportsSteeringByInterruptRestart: false,
     supportsQueuedMessages: true,
+    supportsStrictOutputSchema: true,
     terminalStatusQuality: "strong",
   },
   streaming: {

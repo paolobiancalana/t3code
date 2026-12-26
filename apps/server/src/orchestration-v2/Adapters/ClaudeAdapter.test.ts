@@ -227,6 +227,7 @@ interface ClaudeTurnOptions {
   readonly createdBy?: ProviderAdapter.ProviderAdapterTurnMessage["createdBy"];
   readonly creationSource?: ProviderAdapter.ProviderAdapterTurnMessage["creationSource"];
   readonly agentProfileInstructions?: ProviderAdapter.ProviderAdapterTurnInput["agentProfileInstructions"];
+  readonly outputSchema?: ProviderAdapter.ProviderAdapterTurnInput["outputSchema"];
 }
 
 // A Claude home holding a saved conversation for each id, so resumeThread accepts them.
@@ -360,6 +361,7 @@ const makeClaudeHarness = Effect.fn("ClaudeAdapter.test.makeHarness")(function* 
         ...(opts.inlineContextLength === undefined
           ? {}
           : { inlineContextLength: opts.inlineContextLength }),
+        ...(opts.outputSchema === undefined ? {} : { outputSchema: opts.outputSchema }),
         ...(opts.agentProfileInstructions === undefined
           ? {}
           : { agentProfileInstructions: opts.agentProfileInstructions }),
@@ -1258,6 +1260,100 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
           profileText,
         );
       }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("scopes native structured output to a query's requested schema", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const environment = yield* savedClaudeHome(NATIVE_SESSION);
+      const h = yield* makeClaudeHarness({ environment });
+      const outputSchema = {
+        type: "object",
+        properties: { ready: { type: "boolean" } },
+        required: ["ready"],
+        additionalProperties: false,
+      };
+      yield* h.startTurn("Return the verdict.", { outputSchema });
+      assert.deepEqual(h.claude.latestOptions()?.outputFormat, {
+        type: "json_schema",
+        schema: outputSchema,
+      });
+      const output = { ready: true };
+      const assistantUuid = "00000000-0000-4000-8000-000000000101";
+      const attachmentUuid = "00000000-0000-4000-8000-000000000102";
+      const carrierUuid = "00000000-0000-4000-8000-000000000103";
+      const toolUseId = "toolu_structured";
+      yield* h.claude.emitAll([
+        F.assistantToolUse(
+          { id: toolUseId, name: "StructuredOutput", input: output },
+          { uuid: assistantUuid },
+        ),
+        F.toolResult({ toolUseId, content: "Structured output submitted." }, { uuid: carrierUuid }),
+      ]);
+      yield* fileSystem.writeFileString(
+        path.join(
+          environment.CLAUDE_CONFIG_DIR,
+          "projects",
+          "-workspace",
+          `${NATIVE_SESSION}.jsonl`,
+        ),
+        [
+          {
+            type: "assistant",
+            uuid: assistantUuid,
+            message: { content: [{ type: "tool_use", id: toolUseId, name: "StructuredOutput" }] },
+          },
+          {
+            type: "attachment",
+            uuid: attachmentUuid,
+            parentUuid: assistantUuid,
+            attachment: { type: "structured_output" },
+          },
+          {
+            type: "user",
+            uuid: carrierUuid,
+            parentUuid: assistantUuid,
+            message: { content: [{ type: "tool_result", tool_use_id: toolUseId }] },
+          },
+        ]
+          .map((entry) => JSON.stringify(entry))
+          .join("\n") + "\n",
+      );
+      yield* h.claude.emitAndWait(F.result({ result: "", structuredOutput: output }));
+      const terminal = yield* h.awaitTerminal(1);
+      assert.equal(terminal.status, "completed");
+      assert.deepInclude(terminal, { structuredOutputText: JSON.stringify(output) });
+      assert.equal(h.lastProviderTurn().nativeTurnRef?.nativeId, carrierUuid);
+
+      yield* h.startTurn("Try again.", { outputSchema });
+      assert.equal(h.claude.processCount(), 1);
+      yield* h.claude.emitAndWait(F.result({ structuredOutput: output }));
+      assert.deepInclude(yield* h.awaitTerminal(2), {
+        structuredOutputText: JSON.stringify(output),
+      });
+
+      yield* h.startTurn("Explain in prose.");
+      assert.equal(h.claude.processCount(), 2);
+      assert.equal(h.claude.latestOptions()?.resume, NATIVE_SESSION);
+      assert.isUndefined(h.claude.latestOptions()?.outputFormat);
+      yield* h.claude.emitAndWait(F.result({ result: "Done.", structuredOutput: output }));
+      assert.notProperty(yield* h.awaitTerminal(3), "structuredOutputText");
+
+      yield* h.startTurn("Try the schema again.", { outputSchema });
+      assert.equal(h.claude.processCount(), 3);
+      yield* h.claude.emit(
+        F.result({
+          subtype: "error_max_structured_output_retries",
+          terminalReason: "structured_output_retry_exhausted",
+          isError: true,
+          structuredOutput: output,
+        }),
+      );
+      const failed = yield* h.awaitTerminal(4);
+      assert.equal(failed.status, "failed");
+      assert.notProperty(failed, "structuredOutputText");
+    }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   // regression: #20413 malformed append-system-prompt / --settings launch args fail before opening

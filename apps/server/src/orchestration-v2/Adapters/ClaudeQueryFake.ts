@@ -211,6 +211,7 @@ export const ClaudeSdkFrames = {
       readonly uuid?: string;
       readonly sessionId?: string;
       readonly result?: string;
+      readonly structuredOutput?: unknown;
       readonly subtype?: string;
       readonly isError?: boolean;
       readonly numTurns?: number;
@@ -233,6 +234,7 @@ export const ClaudeSdkFrames = {
       is_error: o.isError ?? false,
       num_turns: o.numTurns ?? 1,
       result: o.result ?? "Done.",
+      structured_output: o.structuredOutput,
       stop_reason: "end_turn",
       total_cost_usd: o.totalCostUsd ?? 0,
       usage: o.usage ?? DEFAULT_USAGE,
