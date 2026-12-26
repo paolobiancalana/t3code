@@ -17,6 +17,7 @@ import * as McpServer from "effect/ai/McpServer";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
+import * as AgentAssignmentSuspensions from "../agentTeams/AgentAssignmentSuspensions.ts";
 import * as AgentAssignments from "../agentTeams/AgentAssignments.ts";
 import * as AgentRegistry from "../agentTeams/AgentRegistry.ts";
 import * as AgentTeamManager from "../agentTeams/AgentTeamManager.ts";
@@ -313,6 +314,7 @@ const layerPeersAndHandoff = Layer.mergeAll(
 const layerAdvertisedTools = McpHttpServer.layerTools.pipe(
   Layer.provide(
     AgentTeamManager.layer.pipe(
+      Layer.provide(AgentAssignmentSuspensions.layer),
       Layer.provide(Layer.merge(AgentAssignments.layer, AgentRegistry.layer)),
     ),
   ),
