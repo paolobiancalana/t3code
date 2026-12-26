@@ -9,7 +9,9 @@ import {
   TeamAgent,
   TeamAgentId,
 } from "./agentProfile.ts";
-import { PositiveInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { IsoDateTime, PositiveInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { ProviderInstanceId } from "./providerInstance.ts";
+import { ServerProviderUsageWindow } from "./providerUsageLimits.ts";
 
 export class AgentTeamManagerError extends Schema.TaggedError<AgentTeamManagerError>()(
   "AgentTeamManagerError",
@@ -36,8 +38,35 @@ export const AgentTeamManagerRead = Schema.Union([
     revision: Schema.optionalKey(PositiveInt),
   }),
   Schema.Struct({ action: Schema.Literal("assignment"), assignmentId: AgentAssignmentId }),
+  Schema.Struct({ action: Schema.Literal("provider_capacity"), agentId: TeamAgentId }),
 ]);
 export type AgentTeamManagerRead = typeof AgentTeamManagerRead.Type;
+
+const ProviderCapacityWindow = Schema.Struct({
+  id: ServerProviderUsageWindow.fields.id,
+  usedPercent: ServerProviderUsageWindow.fields.usedPercent,
+  observedAt: IsoDateTime,
+});
+
+export const AgentProviderCapacity = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  model: TrimmedNonEmptyString,
+  band: Schema.Literals(["ordinary", "reserved", "paused", "unknown", "unavailable"]),
+  reason: Schema.Literals([
+    "within_budget",
+    "reserved_budget",
+    "quota_ceiling",
+    "spend_cap",
+    "quota_missing",
+    "quota_stale",
+    "stale_above_threshold",
+    "usage_access_required",
+    "provider_unavailable",
+  ]),
+  window: Schema.optionalKey(ProviderCapacityWindow),
+  nextCheckAt: Schema.optionalKey(IsoDateTime),
+});
+export type AgentProviderCapacity = typeof AgentProviderCapacity.Type;
 
 export const AgentTeamManagerWrite = Schema.Union([
   Schema.Struct({ action: Schema.Literal("create_agent"), agent: NewAgent }),
@@ -69,6 +98,7 @@ export type AgentTeamManagerWrite = typeof AgentTeamManagerWrite.Type;
 export const AgentTeamManagerReadResult = Schema.Union([
   Schema.Struct({ agent: TeamAgent, revision: AgentProfileRevision }),
   Schema.Struct({ assignment: AgentAssignment }),
+  Schema.Struct({ capacity: AgentProviderCapacity }),
 ]);
 export type AgentTeamManagerReadResult = typeof AgentTeamManagerReadResult.Type;
 

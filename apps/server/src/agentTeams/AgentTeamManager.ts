@@ -13,7 +13,9 @@ import {
   type TeamAgent,
 } from "@t3tools/contracts/agentProfile";
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { resolveProjectProviderInstanceEnabled } from "@t3tools/contracts/settings";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -23,7 +25,11 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
 
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as AgentAssignments from "./AgentAssignments.ts";
+import { evaluateProviderCapacity } from "./AgentProviderCapacity.ts";
 import * as AgentRegistry from "./AgentRegistry.ts";
 
 export class AgentTeamManager extends Context.Service<
@@ -70,6 +76,9 @@ const make = Effect.gen(function* () {
   const registry = yield* AgentRegistry.AgentRegistry;
   const assignments = yield* AgentAssignments.AgentAssignments;
   const orchestrator = yield* OrchestratorV2;
+  const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
+  const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
+  const settings = yield* ServerSettings.ServerSettingsService;
 
   const findLocalThread = SqlSchema.findOneOption({
     Request: ThreadId,
@@ -175,9 +184,27 @@ const make = Effect.gen(function* () {
       const agent = yield* requireAgent(manager, input.agentId, true);
       const revision = yield* registry.getRevision({
         agentId: agent.id,
-        revision: input.revision ?? agent.currentRevision,
+        revision:
+          (input.action === "profile" ? input.revision : undefined) ?? agent.currentRevision,
       });
       if (Option.isNone(revision)) return yield* denied();
+      if (input.action === "provider_capacity") {
+        const selection = revision.value.profile.modelSelection;
+        const enabledForProject = resolveProjectProviderInstanceEnabled(
+          yield* settings.getSettings,
+          manager.projectId,
+          selection.instanceId,
+        );
+        return {
+          capacity: evaluateProviderCapacity({
+            selection,
+            enabledForProject,
+            providers: yield* providerRegistry.getProviders,
+            instances: yield* providerInstances.listInstances,
+            now: yield* Clock.currentTimeMillis,
+          }),
+        };
+      }
       return { agent, revision: revision.value };
     },
     NodeSqliteClient.readOnly,

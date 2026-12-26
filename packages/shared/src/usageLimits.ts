@@ -54,6 +54,26 @@ export function windowLimitsModel(
   return model !== null && scopeToken(model).includes(window.id.slice(SCOPED_WINDOW_PREFIX.length));
 }
 
+export function usageWindowAppliesToModel(
+  provider: Pick<ServerProvider, "driver" | "models">,
+  window: ServerProviderUsageWindow,
+  model: string,
+): boolean {
+  const slug = provider.models.find((entry) => entry.aliases?.includes(model))?.slug ?? model;
+  if (window.modelIds && !window.modelIds.includes(model) && !window.modelIds.includes(slug))
+    return false;
+  if (window.providerIds && !window.providerIds.includes(slug.split("/")[0] ?? "")) return false;
+  if (provider.driver === "claudeAgent") return windowLimitsModel(window, slug);
+  if (provider.driver !== "antigravity") return true;
+
+  // agy meters Gemini and third-party models in separate buckets.
+  const pool = /^(gemini|3p)-/.exec(window.id)?.[1];
+  const family = /^(gemini|claude|gpt)-/.exec(slug)?.[1];
+  return (
+    pool === undefined || family === undefined || (pool === "gemini") === (family === "gemini")
+  );
+}
+
 export function exhaustedUsageWindow(
   provider: ServerProvider | undefined,
   now: number,
@@ -130,20 +150,8 @@ export function exhaustedUsageWindow(
           : undefined;
       return total ?? (/^(auto|default|grok|composer)/.test(model) ? auto && api : api);
     }
-    case "antigravity": {
-      // `agy usage` meters Gemini and Claude/GPT ("3p-") models in separate buckets.
-      // A saved default is an alias of the model the instance advertises as its default.
-      const slug = provider.models.find((entry) => entry.aliases?.includes(model))?.slug ?? model;
-      const family = slug.match(/^(gemini|claude|gpt)-/)?.[1];
-      return exhausted.find((window) => {
-        const pool = window.id.match(/^(gemini|3p)-/)?.[1];
-        return (
-          pool === undefined ||
-          family === undefined ||
-          (pool === "gemini") === (family === "gemini")
-        );
-      });
-    }
+    case "antigravity":
+      return exhausted.find((window) => usageWindowAppliesToModel(provider, window, model));
     case "opencode":
       return exhausted.find(
         (window) => !window.id.startsWith("go_") || model.startsWith("opencode-go/"),

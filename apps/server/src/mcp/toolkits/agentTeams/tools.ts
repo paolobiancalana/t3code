@@ -23,7 +23,8 @@ const common = {
 export const AgentTeamToolkit = Toolkit.make(
   Tool.make("t3_agent_team_read", {
     ...common,
-    description: "Read a profile revision or a direct report's assignment and validated result.",
+    description:
+      "Read an agent's profile, provider quota band for its current model, or a direct report's assignment and validated result.",
     parameters: Schema.Struct({ request: AgentTeamManagerRead }),
     success: AgentTeamManagerReadResult,
   })

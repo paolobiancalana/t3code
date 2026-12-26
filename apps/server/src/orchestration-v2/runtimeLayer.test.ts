@@ -5408,10 +5408,44 @@ it.layer(layerSharedApplicationDataPlaneTest)("workflow agent steps", (it) => {
 
 const decodeManagerWriteResult = Schema.decodeUnknownEffect(AgentTeamManagerWriteResult);
 
+const layerAgentCapacityProvider = Layer.effect(
+  ProviderRegistry.ProviderRegistry,
+  Effect.gen(function* () {
+    const registry = yield* ProviderRegistry.ProviderRegistry;
+    return {
+      ...registry,
+      getProviders: Effect.gen(function* () {
+        const checkedAt = DateTime.formatIso(yield* DateTime.now);
+        return [
+          {
+            instanceId: modelSelection.instanceId,
+            driver,
+            enabled: true,
+            installed: true,
+            status: "ready",
+            auth: { status: "authenticated", type: "oauth" },
+            version: null,
+            checkedAt,
+            models: [],
+            slashCommands: [],
+            skills: [],
+            usageLimits: {
+              checkedAt,
+              windows: [{ id: "secondary", kind: "weekly", label: "Weekly", usedPercent: 87 }],
+            },
+          },
+        ] as const;
+      }),
+    };
+  }),
+).pipe(Layer.provide(ProviderRegistry.layerEmpty));
+
 const layerAgentRuntimeTest = Layer.merge(
   layerTerminalManagerTest,
   PendingSettleScripts.layer,
 ).pipe(
+  Layer.provideMerge(layerTestProviderInstanceRegistry),
+  Layer.provideMerge(ServerSettings.layerTest()),
   Layer.provideMerge(layerSharedApplicationDataPlaneTest),
   Layer.provideMerge(layerPlatformTest),
   Layer.provideMerge(layerServerConfig),
@@ -5420,7 +5454,7 @@ const layerAgentRuntimeTest = Layer.merge(
 it.layer(
   McpHttpServer.layerAgentTeamToolkit.pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-    Layer.provideMerge(AgentTeamManager.layer),
+    Layer.provideMerge(AgentTeamManager.layer.pipe(Layer.provide(layerAgentCapacityProvider))),
     Layer.provideMerge(
       Layer.mergeAll(
         AgentRegistry.layer,
@@ -5557,6 +5591,22 @@ it.layer(
         });
         assert("revision" in previous);
         assert.equal(previous.revision.profile.instructions, profile.instructions);
+        const capacityRequest = { action: "provider_capacity", agentId } as const;
+        const providerCapacity = yield* readOnlyRpc[WS_METHODS.agentTeamsRead]({
+          managerThreadId,
+          request: capacityRequest,
+        });
+        assert("capacity" in providerCapacity);
+        assert.equal(providerCapacity.capacity.band, "reserved");
+        assert.equal(providerCapacity.capacity.window?.usedPercent, 87);
+        const foreignCapacity = yield* Effect.flip(
+          readOnlyRpc[WS_METHODS.agentTeamsRead]({
+            managerThreadId: foreignThreadId,
+            request: capacityRequest,
+          }),
+        );
+        assert(foreignCapacity._tag === "AgentTeamManagerError");
+        assert.equal(foreignCapacity.code, "denied");
 
         const captured = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const managerStarted = yield* Deferred.make<void>();
@@ -5635,6 +5685,9 @@ it.layer(
               }),
             ),
           );
+
+        const mcpCapacity = yield* call("t3_agent_team_read", capacityRequest);
+        assert.deepEqual(mcpCapacity.structuredContent, providerCapacity);
 
         const assignmentId = AgentAssignmentId.make("manager-review");
         const request = {
