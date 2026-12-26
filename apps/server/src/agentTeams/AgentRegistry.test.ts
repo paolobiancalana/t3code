@@ -1,5 +1,6 @@
+import { AgentAssignmentId, AgentTaskId } from "@t3tools/contracts/agentAssignment";
 import { AgentTeamId, TeamAgentId, type AgentProfile } from "@t3tools/contracts/agentProfile";
-import { ProjectId, ProviderThreadId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProjectId, ProviderThreadId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -12,6 +13,7 @@ import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
+import * as AgentAssignments from "./AgentAssignments.ts";
 import * as AgentRegistry from "./AgentRegistry.ts";
 
 const projectId = ProjectId.make("project");
@@ -154,6 +156,223 @@ it.effect("protects the team tree and only adopts an unclaimed idle thread in th
     assert.isNull((yield* registry.releaseThread(agentId, threadId)).threadId);
     assert.equal((yield* registry.adoptThread(memberId, threadId)).threadId, threadId);
   }).pipe(Effect.provide(AgentRegistry.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)))),
+);
+
+it.effect(
+  "recovers an exclusive agent assignment and unlocks its dependents after settlement",
+  () =>
+    Effect.gen(function* () {
+      const directory = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const databasePath = (yield* Path.Path).join(directory, "statev2.sqlite");
+      const agentLayer = Layer.merge(AgentRegistry.layer, AgentAssignments.layer).pipe(
+        Layer.provideMerge(Sqlite.layerFromPath(databasePath)),
+      );
+      const repository = `/work/${projectId}`;
+      const predecessor = {
+        id: AgentTaskId.make("predecessor"),
+        teamId,
+        title: "Implement",
+        writeRepository: repository,
+        predecessors: [],
+      };
+      const successor = {
+        id: AgentTaskId.make("successor"),
+        teamId,
+        title: "Review",
+        writeRepository: null,
+        predecessors: [predecessor.id],
+      };
+      const competing = { ...predecessor, id: AgentTaskId.make("competing") };
+      const initialClaims = [
+        {
+          id: AgentAssignmentId.make("first"),
+          taskId: predecessor.id,
+          agentId,
+          assignedBy: "manager",
+        },
+        {
+          id: AgentAssignmentId.make("second"),
+          taskId: predecessor.id,
+          agentId: memberId,
+          assignedBy: "manager",
+        },
+      ];
+      const reject = (reason: AgentAssignments.AgentAssignmentRejected["reason"]) =>
+        new AgentAssignments.AgentAssignmentRejected({ reason });
+
+      const winner = yield* Effect.gen(function* () {
+        const registry = yield* AgentRegistry.AgentRegistry;
+        const assignments = yield* AgentAssignments.AgentAssignments;
+        const sql = yield* SqlClient.SqlClient;
+        yield* insertProject(projectId);
+        yield* sql`
+        INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, provider_instance_id, runtime_mode,
+            interaction_mode, created_at, updated_at, payload_json)
+        VALUES
+          (${threadId}, ${projectId}, 'Lead', 'codex', 'codex', 'auto', 'default', '2026-01-01', '2026-01-01', '{}'),
+          (${otherThreadId}, ${projectId}, 'Member', 'codex', 'codex', 'auto', 'default', '2026-01-01', '2026-01-01', '{}')
+      `;
+        yield* registry.createTeam({ id: teamId, projectId, name: "Review" });
+        yield* registry.createAgent(
+          { id: agentId, teamId, name: "Lead", managerId: null, profile },
+          "owner",
+        );
+        yield* registry.createAgent(
+          { id: memberId, teamId, name: "Member", managerId: agentId, profile },
+          "owner",
+        );
+        yield* registry.adoptThread(agentId, threadId);
+        yield* registry.adoptThread(memberId, otherThreadId);
+
+        assert.deepEqual(
+          yield* Effect.flip(assignments.createTask(successor)),
+          reject("invalid_predecessor"),
+        );
+        assert.isTrue(Option.isNone(yield* assignments.getTask(successor.id)));
+        const task = yield* assignments.createTask(predecessor);
+        assert.deepEqual(yield* assignments.createTask(predecessor), task);
+        assert.deepEqual(
+          yield* Effect.flip(assignments.createTask({ ...predecessor, title: "Different" })),
+          reject("identity_conflict"),
+        );
+        yield* assignments.createTask(successor);
+        yield* assignments.createTask(competing);
+        const privateUseId = AgentTaskId.make("\uE000");
+        const emojiId = AgentTaskId.make("😀");
+        yield* assignments.createTask({ ...competing, id: privateUseId });
+        yield* assignments.createTask({ ...competing, id: emojiId });
+        const unicode = {
+          ...competing,
+          id: AgentTaskId.make("unicode"),
+          predecessors: [privateUseId, emojiId],
+        };
+        const created = yield* assignments.createTask(unicode);
+        assert.deepEqual(
+          yield* assignments.createTask({ ...unicode, predecessors: [emojiId, privateUseId] }),
+          created,
+        );
+        yield* sql`UPDATE projection_projects SET archived_at = '2026-01-02' WHERE project_id = ${projectId}`;
+        assert.deepEqual(
+          yield* Effect.flip(
+            assignments.createTask({ ...competing, id: AgentTaskId.make("archived") }),
+          ),
+          reject("project_unavailable"),
+        );
+        assert.deepEqual(
+          yield* Effect.flip(assignments.claim(initialClaims[0]!)),
+          reject("agent_unavailable"),
+        );
+        yield* sql`UPDATE projection_projects SET archived_at = NULL WHERE project_id = ${projectId}`;
+        assert.deepEqual(
+          yield* Effect.flip(assignments.claim({ ...initialClaims[0]!, taskId: successor.id })),
+          reject("task_waiting"),
+        );
+        const results = yield* Effect.forEach(
+          initialClaims,
+          (claim) => Effect.result(assignments.claim(claim)),
+          {
+            concurrency: 2,
+          },
+        );
+        const accepted = results.filter(Result.isSuccess);
+        assert.lengthOf(accepted, 1);
+        assert.deepEqual(
+          results.filter(Result.isFailure).map((result) => result.failure),
+          [reject("assignment_conflict")],
+        );
+        const claim = accepted[0]!.success;
+        const otherAgent = claim.agentId === agentId ? memberId : agentId;
+        const competingClaim = {
+          ...claim,
+          id: AgentAssignmentId.make("competing-claim"),
+          taskId: competing.id,
+        };
+        assert.deepEqual(
+          yield* Effect.flip(assignments.claim({ ...competingClaim, agentId: otherAgent })),
+          reject("assignment_conflict"),
+        );
+        const readOnly = yield* assignments.createTask({
+          ...competing,
+          id: AgentTaskId.make("read-only"),
+          writeRepository: null,
+        });
+        assert.deepEqual(
+          yield* Effect.flip(assignments.claim({ ...competingClaim, taskId: readOnly.id })),
+          reject("assignment_conflict"),
+        );
+        assert.deepEqual(
+          yield* Effect.flip(registry.releaseThread(claim.agentId, claim.threadId)),
+          new AgentRegistry.AgentRegistryRejected({ reason: "thread_busy" }),
+        );
+        return claim;
+      }).pipe(Effect.provide(agentLayer));
+
+      yield* Effect.gen(function* () {
+        const assignments = yield* AgentAssignments.AgentAssignments;
+        const sql = yield* SqlClient.SqlClient;
+        assert.deepEqual(Option.getOrThrow(yield* assignments.getAssignment(winner.id)), winner);
+        assert.deepEqual(yield* assignments.claim(winner), winner);
+        assert.deepEqual(
+          yield* Effect.flip(assignments.claim({ ...winner, assignedBy: "another manager" })),
+          reject("identity_conflict"),
+        );
+        const worktreePath = "/assigned/implementation";
+        const linked = yield* assignments.linkResource(winner.id, { worktreePath });
+        assert.deepEqual(yield* assignments.linkResource(winner.id, { worktreePath }), linked);
+        assert.deepEqual(
+          yield* Effect.flip(
+            assignments.linkResource(winner.id, { worktreePath: "/assigned/another" }),
+          ),
+          reject("resource_conflict"),
+        );
+        yield* assignments.settle(winner.id, "failed");
+        assert.deepEqual(
+          yield* Effect.flip(assignments.linkResource(winner.id, { worktreePath })),
+          reject("assignment_unavailable"),
+        );
+
+        const retry = yield* assignments.claim({ ...winner, id: AgentAssignmentId.make("retry") });
+        assert.equal(retry.attempt, 2);
+        const runId = RunId.make("assignment-run");
+        const historicalRun = RunId.make("historical-run");
+        yield* assignments.linkResource(retry.id, { worktreePath });
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_runs
+            (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+          VALUES (${historicalRun}, ${retry.threadId}, 1, 'codex', 'completed', '2026-01-01', '{}')
+        `;
+        assert.deepEqual(
+          yield* Effect.flip(assignments.linkResource(retry.id, { runId: historicalRun })),
+          reject("resource_conflict"),
+        );
+        assert.deepEqual(
+          yield* Effect.flip(assignments.linkResource(retry.id, { runId })),
+          reject("resource_conflict"),
+        );
+        yield* sql`
+        INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+        VALUES (${runId}, ${retry.threadId}, 2, 'codex', 'running', '2026-01-01',
+          json_object('userMessageId', ${retry.messageId}))
+      `;
+        yield* assignments.linkResource(retry.id, { runId });
+        assert.deepEqual(
+          yield* Effect.flip(assignments.settle(retry.id, "failed")),
+          reject("thread_busy"),
+        );
+        yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = ${runId}`;
+        const settled = yield* assignments.settle(retry.id, "completed");
+        assert.deepEqual(yield* assignments.settle(retry.id, "completed"), settled);
+        const ready = yield* assignments.claim({
+          ...retry,
+          id: AgentAssignmentId.make("review"),
+          taskId: successor.id,
+        });
+        assert.equal(ready.attempt, 1);
+        assert.equal(ready.taskId, successor.id);
+      }).pipe(Effect.provide(agentLayer));
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("resolves thread profiles with moved thread and pinned revision handling", () =>

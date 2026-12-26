@@ -229,6 +229,8 @@ const make = Effect.gen(function* () {
     UNION ALL
     SELECT 1 FROM orchestration_v2_projection_runtime_requests
     WHERE thread_id = ${threadId} AND status = 'pending'
+    UNION ALL
+    SELECT 1 FROM agent_assignments WHERE thread_id = ${threadId} AND settled_at IS NULL
   `;
 
   const createTeam = Effect.fn("AgentRegistry.createTeam")(

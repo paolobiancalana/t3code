@@ -538,6 +538,7 @@ const migrationEntries = [
     "AgentProviderThreadProfiles",
     () => import("./Migrations/189_AgentProviderThreadProfiles.ts"),
   ],
+  [190, "AgentAssignments", () => import("./Migrations/190_AgentAssignments.ts")],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

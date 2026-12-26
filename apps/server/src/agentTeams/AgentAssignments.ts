@@ -1,0 +1,362 @@
+import {
+  AgentAssignment,
+  AgentAssignmentId,
+  type AgentAssignmentOutcome,
+  AgentTask,
+  AgentTaskId,
+  ClaimAgentAssignment,
+  CreateAgentTask,
+} from "@t3tools/contracts/agentAssignment";
+import type { AgentTeamId } from "@t3tools/contracts/agentProfile";
+import { ThreadId, type RunId, type TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
+import { ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES } from "@t3tools/contracts/orchestrationV2";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlSchema from "effect/sql/SqlSchema";
+
+const rejections = {
+  identity_conflict: "This identifier already belongs to a different request.",
+  project_unavailable: "The team's project is unavailable.",
+  repository_unavailable: "The write repository is not registered in the team's project.",
+  invalid_predecessor: "A predecessor must be an existing task in the same team.",
+  task_unavailable: "The task is missing or already completed.",
+  task_waiting: "The task is waiting for its predecessors.",
+  agent_unavailable: "The agent must have an active primary thread in the team's project.",
+  thread_busy: "The agent's thread is busy.",
+  assignment_conflict: "The task, agent or write repository is already assigned.",
+  assignment_unavailable: "The assignment is missing or already settled.",
+  resource_conflict: "The assignment cannot be linked to these resources.",
+  result_unavailable: "A completed assignment must have a run and any required worktree.",
+} as const;
+
+export class AgentAssignmentRejected extends Schema.TaggedError<AgentAssignmentRejected>()(
+  "AgentAssignmentRejected",
+  { reason: Schema.Literals(Object.keys(rejections) as Array<keyof typeof rejections>) },
+) {
+  override get message(): string {
+    return rejections[this.reason];
+  }
+}
+
+export class AgentAssignmentStorageError extends Schema.TaggedError<AgentAssignmentStorageError>()(
+  "AgentAssignmentStorageError",
+  { cause: Schema.Defect() },
+) {}
+
+type AssignmentError = AgentAssignmentRejected | AgentAssignmentStorageError;
+type ResourceInput =
+  | { readonly worktreePath: typeof TrimmedNonEmptyString.Type }
+  | { readonly runId: RunId };
+
+export class AgentAssignments extends Context.Service<
+  AgentAssignments,
+  {
+    readonly createTask: (input: CreateAgentTask) => Effect.Effect<AgentTask, AssignmentError>;
+    readonly getTask: (id: AgentTaskId) => Effect.Effect<Option.Option<AgentTask>, AssignmentError>;
+    readonly claim: (
+      input: ClaimAgentAssignment,
+    ) => Effect.Effect<AgentAssignment, AssignmentError>;
+    readonly getAssignment: (
+      id: AgentAssignmentId,
+    ) => Effect.Effect<Option.Option<AgentAssignment>, AssignmentError>;
+    readonly linkResource: (
+      id: AgentAssignmentId,
+      resource: ResourceInput,
+    ) => Effect.Effect<AgentAssignment, AssignmentError>;
+    readonly settle: (
+      id: AgentAssignmentId,
+      outcome: AgentAssignmentOutcome,
+    ) => Effect.Effect<AgentAssignment, AssignmentError>;
+  }
+>()("t3/agentTeams/AgentAssignments") {}
+
+const isRejection = Schema.is(AgentAssignmentRejected);
+const assignmentError = (cause: unknown) =>
+  isRejection(cause) ? cause : new AgentAssignmentStorageError({ cause });
+
+const make = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const assignmentColumns = sql`
+    id, task_id AS "taskId", agent_id AS "agentId", assigned_by AS "assignedBy",
+    thread_id AS "threadId", 'message:agent-assignment:' || id AS "messageId",
+    profile_revision AS "profileRevision", attempt,
+    worktree_path AS "worktreePath", run_id AS "runId", claimed_at AS "claimedAt",
+    outcome, settled_at AS "settledAt"
+  `;
+  const findAssignment = SqlSchema.findOneOption({
+    Request: AgentAssignmentId,
+    Result: AgentAssignment,
+    execute: (id) => sql`SELECT ${assignmentColumns} FROM agent_assignments WHERE id = ${id}`,
+  });
+  const findTask = SqlSchema.findOneOption({
+    Request: AgentTaskId,
+    Result: Schema.Struct({
+      ...AgentTask.fields,
+      predecessors: Schema.fromJsonString(CreateAgentTask.fields.predecessors),
+    }),
+    execute: (id) => sql`
+      SELECT id, team_id AS "teamId", title, write_repository AS "writeRepository",
+        created_at AS "createdAt", completed_at AS "completedAt", (
+          SELECT json_group_array(predecessor_id ORDER BY predecessor_id)
+          FROM agent_task_predecessors WHERE task_id = ${id}
+        ) AS predecessors
+      FROM agent_tasks WHERE id = ${id}
+    `,
+  });
+  const findEligibleThread = SqlSchema.findOneOption({
+    Request: ClaimAgentAssignment,
+    Result: Schema.Struct({
+      threadId: ThreadId,
+      profileRevision: AgentAssignment.fields.profileRevision,
+    }),
+    execute: ({ agentId, taskId }) => sql`
+      SELECT thread.thread_id AS "threadId", agent.current_revision AS "profileRevision"
+      FROM agent_tasks AS task
+      JOIN team_agents AS agent ON agent.id = ${agentId} AND agent.team_id = task.team_id
+      JOIN agent_teams AS team ON team.id = task.team_id
+      JOIN projection_projects AS project ON project.project_id = team.project_id
+      JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = agent.thread_id
+      WHERE task.id = ${taskId} AND agent.retired_at IS NULL
+        AND project.archived_at IS NULL AND project.deleted_at IS NULL
+        AND thread.project_id = team.project_id AND thread.archived_at IS NULL AND thread.deleted_at IS NULL
+        AND json_extract(thread.payload_json, '$.lineage.relationshipToParent') IS NULL
+        AND json_extract(thread.payload_json, '$.delegatedFrom') IS NULL
+    `,
+  });
+  const requireAssignment = Effect.fn("AgentAssignments.requireAssignment")(function* (
+    id: AgentAssignmentId,
+  ) {
+    const assignment = yield* findAssignment(id);
+    if (Option.isNone(assignment)) {
+      return yield* new AgentAssignmentRejected({ reason: "assignment_unavailable" });
+    }
+    return assignment.value;
+  });
+  const requireIdleThread = Effect.fn("AgentAssignments.requireIdleThread")(function* (
+    threadId: ThreadId,
+  ) {
+    const busy = yield* sql`
+      SELECT 1 WHERE EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_runs
+        WHERE thread_id = ${threadId}
+          AND status IN ${sql.in(ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES)}
+      ) OR EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_runtime_requests
+        WHERE thread_id = ${threadId} AND status = 'pending'
+      )
+    `;
+    if (busy.length !== 0) return yield* new AgentAssignmentRejected({ reason: "thread_busy" });
+  });
+  const requireRegisteredRepository = Effect.fn("AgentAssignments.requireRegisteredRepository")(
+    function* (teamId: AgentTeamId, repository: CreateAgentTask["writeRepository"]) {
+      if (repository === null) return;
+      const registered = yield* sql`
+        SELECT 1 FROM agent_teams AS team
+        JOIN projection_projects AS project ON project.project_id = team.project_id
+        WHERE team.id = ${teamId} AND project.archived_at IS NULL AND project.deleted_at IS NULL AND (
+          project.workspace_root = ${repository} OR EXISTS (
+            SELECT 1 FROM json_each(project.tracked_folders_json) AS folder
+            WHERE json_extract(folder.value, '$.path') = ${repository}
+          )
+        )
+      `;
+      if (registered.length === 0) {
+        return yield* new AgentAssignmentRejected({ reason: "repository_unavailable" });
+      }
+    },
+  );
+
+  const createTask = Effect.fn("AgentAssignments.createTask")(
+    function* (input: CreateAgentTask) {
+      const predecessors = new Set(input.predecessors);
+      const existing = yield* findTask(input.id);
+      if (Option.isSome(existing)) {
+        const task = existing.value;
+        if (
+          task.teamId !== input.teamId ||
+          task.title !== input.title ||
+          task.writeRepository !== input.writeRepository ||
+          task.predecessors.length !== predecessors.size ||
+          !task.predecessors.every((id) => predecessors.has(id))
+        ) {
+          return yield* new AgentAssignmentRejected({ reason: "identity_conflict" });
+        }
+        return task;
+      }
+
+      const createdAt = DateTime.formatIso(yield* DateTime.now);
+      const inserted = yield* sql`
+        INSERT INTO agent_tasks (id, team_id, title, write_repository, created_at)
+        SELECT ${input.id}, team.id, ${input.title}, ${input.writeRepository}, ${createdAt}
+        FROM agent_teams AS team
+        JOIN projection_projects AS project ON project.project_id = team.project_id
+        WHERE team.id = ${input.teamId} AND project.archived_at IS NULL AND project.deleted_at IS NULL
+        RETURNING id
+      `;
+      if (inserted.length === 0) {
+        return yield* new AgentAssignmentRejected({ reason: "project_unavailable" });
+      }
+      yield* requireRegisteredRepository(input.teamId, input.writeRepository);
+      if (predecessors.size > 0) {
+        const linked = yield* sql`
+          INSERT INTO agent_task_predecessors (team_id, task_id, predecessor_id)
+          SELECT team_id, ${input.id}, id FROM agent_tasks
+          WHERE team_id = ${input.teamId} AND id <> ${input.id} AND id IN ${sql.in([...predecessors])}
+          RETURNING predecessor_id
+        `;
+        if (linked.length !== predecessors.size) {
+          return yield* new AgentAssignmentRejected({ reason: "invalid_predecessor" });
+        }
+      }
+      return Option.getOrThrow(yield* findTask(input.id));
+    },
+    sql.withTransaction,
+    Effect.mapError(assignmentError),
+  );
+
+  const claim = Effect.fn("AgentAssignments.claim")(
+    function* (input: ClaimAgentAssignment) {
+      const existing = yield* findAssignment(input.id);
+      if (Option.isSome(existing)) {
+        const assignment = existing.value;
+        if (
+          assignment.taskId !== input.taskId ||
+          assignment.agentId !== input.agentId ||
+          assignment.assignedBy !== input.assignedBy
+        ) {
+          return yield* new AgentAssignmentRejected({ reason: "identity_conflict" });
+        }
+        return assignment;
+      }
+      const task = yield* findTask(input.taskId);
+      if (Option.isNone(task) || task.value.completedAt !== null) {
+        return yield* new AgentAssignmentRejected({ reason: "task_unavailable" });
+      }
+      const waiting = yield* sql`
+        SELECT 1 FROM agent_task_predecessors AS link
+        JOIN agent_tasks AS predecessor ON predecessor.id = link.predecessor_id
+        WHERE link.task_id = ${input.taskId} AND predecessor.completed_at IS NULL LIMIT 1
+      `;
+      if (waiting.length !== 0) {
+        return yield* new AgentAssignmentRejected({ reason: "task_waiting" });
+      }
+      const eligible = yield* findEligibleThread(input);
+      if (Option.isNone(eligible)) {
+        return yield* new AgentAssignmentRejected({ reason: "agent_unavailable" });
+      }
+      const { threadId, profileRevision } = eligible.value;
+      yield* requireIdleThread(threadId);
+      yield* requireRegisteredRepository(task.value.teamId, task.value.writeRepository);
+      const claimedAt = DateTime.formatIso(yield* DateTime.now);
+      const rows = yield* sql`
+        INSERT INTO agent_assignments (
+          id, team_id, task_id, agent_id, assigned_by, thread_id, profile_revision,
+          attempt, write_repository, claimed_at
+        )
+        VALUES (
+          ${input.id}, ${task.value.teamId}, ${input.taskId}, ${input.agentId}, ${input.assignedBy},
+          ${threadId}, ${profileRevision}, (
+            SELECT COALESCE(MAX(attempt), 0) + 1 FROM agent_assignments WHERE task_id = ${input.taskId}
+          ), ${task.value.writeRepository}, ${claimedAt}
+        ) ON CONFLICT DO NOTHING
+        RETURNING id
+      `;
+      if (rows.length === 0) {
+        return yield* new AgentAssignmentRejected({ reason: "assignment_conflict" });
+      }
+      return yield* requireAssignment(input.id);
+    },
+    sql.withTransaction,
+    Effect.mapError(assignmentError),
+  );
+
+  const linkResource = Effect.fn("AgentAssignments.linkResource")(
+    function* (id: AgentAssignmentId, resource: ResourceInput) {
+      const assignment = yield* requireAssignment(id);
+      if (assignment.settledAt !== null) {
+        return yield* new AgentAssignmentRejected({ reason: "assignment_unavailable" });
+      }
+      const rows =
+        "worktreePath" in resource
+          ? yield* sql`
+            UPDATE OR IGNORE agent_assignments SET worktree_path = ${resource.worktreePath}
+            WHERE id = ${id} AND write_repository IS NOT NULL
+              AND (worktree_path IS NULL OR worktree_path = ${resource.worktreePath})
+            RETURNING id
+          `
+          : yield* sql`
+            UPDATE OR IGNORE agent_assignments SET run_id = ${resource.runId}
+            WHERE id = ${id} AND (run_id IS NULL OR run_id = ${resource.runId})
+              AND (worktree_path IS NOT NULL OR write_repository IS NULL)
+              AND EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs
+                WHERE run_id = ${resource.runId} AND thread_id = ${assignment.threadId}
+                  AND json_extract(payload_json, '$.userMessageId') = ${assignment.messageId}
+              )
+            RETURNING id
+          `;
+      if (rows.length === 0) {
+        return yield* new AgentAssignmentRejected({ reason: "resource_conflict" });
+      }
+      return yield* requireAssignment(id);
+    },
+    sql.withTransaction,
+    Effect.mapError(assignmentError),
+  );
+
+  const settle = Effect.fn("AgentAssignments.settle")(
+    function* (id: AgentAssignmentId, outcome: AgentAssignmentOutcome) {
+      const assignment = yield* requireAssignment(id);
+      if (assignment.outcome === outcome) return assignment;
+      if (assignment.settledAt !== null) {
+        return yield* new AgentAssignmentRejected({ reason: "assignment_unavailable" });
+      }
+      yield* requireIdleThread(assignment.threadId);
+      const settledAt = DateTime.formatIso(yield* DateTime.now);
+      if (outcome === "completed") {
+        const rows = yield* sql`
+          UPDATE agent_tasks SET completed_at = ${settledAt}
+          WHERE id = ${assignment.taskId} AND completed_at IS NULL AND EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_runs
+            WHERE run_id = ${assignment.runId} AND status = 'completed'
+          )
+          RETURNING id
+        `;
+        if (rows.length === 0) {
+          return yield* new AgentAssignmentRejected({ reason: "result_unavailable" });
+        }
+      }
+      yield* sql`
+        UPDATE agent_assignments SET outcome = ${outcome}, settled_at = ${settledAt} WHERE id = ${id}
+      `;
+      return { ...assignment, outcome, settledAt };
+    },
+    sql.withTransaction,
+    Effect.mapError(assignmentError),
+  );
+
+  return AgentAssignments.of({
+    createTask,
+    getTask: Effect.fn("AgentAssignments.getTask")(
+      findTask,
+      NodeSqliteClient.readOnly,
+      Effect.mapError(assignmentError),
+    ),
+    claim,
+    getAssignment: Effect.fn("AgentAssignments.getAssignment")(
+      findAssignment,
+      NodeSqliteClient.readOnly,
+      Effect.mapError(assignmentError),
+    ),
+    linkResource,
+    settle,
+  });
+});
+
+export const layer = Layer.effect(AgentAssignments, make);
