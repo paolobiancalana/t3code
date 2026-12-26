@@ -1,5 +1,5 @@
 import { AgentTeamId, TeamAgentId, type AgentProfile } from "@t3tools/contracts/agentProfile";
-import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProjectId, ProviderThreadId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -153,5 +153,122 @@ it.effect("protects the team tree and only adopts an unclaimed idle thread in th
     yield* sql`UPDATE orchestration_v2_projection_runtime_requests SET status = 'resolved' WHERE runtime_request_id = 'open-request'`;
     assert.isNull((yield* registry.releaseThread(agentId, threadId)).threadId);
     assert.equal((yield* registry.adoptThread(memberId, threadId)).threadId, threadId);
+  }).pipe(Effect.provide(AgentRegistry.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)))),
+);
+
+it.effect("resolves thread profiles with moved thread and pinned revision handling", () =>
+  Effect.gen(function* () {
+    yield* insertProject(projectId);
+    yield* insertProject(otherProjectId);
+    const sql = yield* SqlClient.SqlClient;
+    const unassociatedThreadId = ThreadId.make("unassociated-thread");
+
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_threads
+        (thread_id, project_id, title, default_provider, provider_instance_id, runtime_mode,
+          interaction_mode, created_at, updated_at, payload_json)
+      VALUES
+        (${threadId}, ${projectId}, 'Active', 'codex', 'codex', 'auto', 'default', '2026-01-01', '2026-01-01', '{}'),
+        (${unassociatedThreadId}, ${projectId}, 'Unassociated', 'codex', 'codex', 'auto', 'default', '2026-01-01', '2026-01-01', '{}')
+    `;
+
+    const registry = yield* AgentRegistry.AgentRegistry;
+    yield* registry.createTeam({ id: teamId, projectId, name: "Review" });
+    yield* registry.createAgent(
+      { id: agentId, teamId, name: "Lead", managerId: null, profile },
+      "owner",
+    );
+
+    yield* registry.adoptThread(agentId, threadId);
+    const conversation = {
+      threadId,
+      providerThreadId: ProviderThreadId.make("agent-native-conversation"),
+      hasNativeConversation: false,
+    };
+    const freshContextRequired = new AgentRegistry.AgentRegistryRejected({
+      reason: "fresh_context_required",
+    });
+    assert.deepEqual(
+      yield* Effect.flip(
+        registry.resolveProviderThreadProfile({ ...conversation, hasNativeConversation: true }),
+      ),
+      freshContextRequired,
+    );
+    const first = Option.getOrThrow(yield* registry.resolveProviderThreadProfile(conversation));
+    assert.equal(first.revision.revision, 1);
+    assert.isTrue(first.needsPin);
+    yield* registry.pinProviderThreadProfile({ ...conversation, revision: first.revision });
+    yield* registry.reviseProfile(
+      { agentId, expectedRevision: 1, profile: { ...profile, instructions: "Second version." } },
+      "updater",
+    );
+
+    assert.isTrue(
+      Option.isNone(
+        yield* registry.resolveProviderThreadProfile({
+          ...conversation,
+          threadId: unassociatedThreadId,
+          providerThreadId: ProviderThreadId.make("unassociated-conversation"),
+        }),
+      ),
+    );
+
+    const unavailable = new AgentRegistry.AgentRegistryRejected({ reason: "profile_unavailable" });
+    const resumed = { ...conversation, hasNativeConversation: true };
+    const pinned = Option.getOrThrow(
+      yield* registry.resolveProviderThreadProfile(resumed),
+    ).revision;
+    assert.equal(pinned.revision, 1);
+    assert.deepEqual(pinned.profile, profile);
+    assert.equal(pinned.createdBy, "owner");
+    const cleared = {
+      ...conversation,
+      providerThreadId: ProviderThreadId.make("cleared-native-conversation"),
+    };
+    const current = Option.getOrThrow(
+      yield* registry.resolveProviderThreadProfile(cleared),
+    ).revision;
+    assert.equal(current.revision, 2);
+    assert.equal(current.profile.instructions, "Second version.");
+    assert.equal(current.createdBy, "updater");
+    const repin = yield* Effect.flip(
+      registry.pinProviderThreadProfile({ ...conversation, revision: current }),
+    );
+    assert.deepEqual(repin, unavailable);
+
+    yield* registry.releaseThread(agentId, threadId);
+    assert.deepEqual(
+      yield* Effect.flip(
+        registry.resolveProviderThreadProfile({ ...conversation, hasNativeConversation: true }),
+      ),
+      freshContextRequired,
+    );
+    yield* registry.adoptThread(agentId, threadId);
+
+    assert.isTrue(
+      Result.isFailure(
+        yield* Effect.result(
+          sql`UPDATE orchestration_v2_projection_threads SET project_id = ${otherProjectId} WHERE thread_id = ${threadId}`,
+        ),
+      ),
+    );
+    yield* sql`UPDATE agent_teams SET project_id = ${otherProjectId} WHERE id = ${teamId}`;
+    assert.deepEqual(
+      yield* Effect.flip(registry.resolveProviderThreadProfile(resumed)),
+      unavailable,
+    );
+    yield* sql`UPDATE agent_teams SET project_id = ${projectId} WHERE id = ${teamId}`;
+
+    yield* sql`UPDATE orchestration_v2_projection_threads SET archived_at = '2026-01-02' WHERE thread_id = ${threadId}`;
+    assert.deepEqual(
+      yield* Effect.flip(registry.resolveProviderThreadProfile(resumed)),
+      unavailable,
+    );
+
+    yield* sql`UPDATE orchestration_v2_projection_threads SET archived_at = NULL, deleted_at = '2026-01-02' WHERE thread_id = ${threadId}`;
+    assert.deepEqual(
+      yield* Effect.flip(registry.resolveProviderThreadProfile(resumed)),
+      unavailable,
+    );
   }).pipe(Effect.provide(AgentRegistry.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)))),
 );

@@ -15,6 +15,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as EffectAcpErrors from "effect-acp/errors";
 
+import { ProviderAdapterProfileInstructionError } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 import type { AntigravityAuth } from "../../provider/AntigravityAuth.ts";
@@ -197,6 +198,7 @@ export function makeAntigravityAcpAdapterFlavor(
   ];
   const makeRuntime = Effect.fn("AntigravityAdapter.makeRuntime")(
     function* (input: AcpAdapterRuntimeInput) {
+      const { agentProfileInstructions, ...runtimeInput } = input;
       const scope = yield* Scope.fork(yield* Effect.scope);
       const profileMcpLogFile =
         profileDirectory === undefined
@@ -213,10 +215,31 @@ export function makeAntigravityAcpAdapterFlavor(
         .withProcess(
           Scope.close(scope, Exit.void),
           options.makeRuntime({
-            ...input,
+            ...runtimeInput,
             ...(profileMcpLogFile === undefined ? {} : { profileMcpLogFile }),
             clientFileReads: true,
-            sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
+            sessionSystemPromptAppend:
+              agentProfileInstructions === undefined
+                ? PULL_REQUEST_LINKING_INSTRUCTIONS
+                : [PULL_REQUEST_LINKING_INSTRUCTIONS, agentProfileInstructions.text].join("\n\n"),
+            ...(agentProfileInstructions === undefined
+              ? {}
+              : {
+                  onInitialized: (result) =>
+                    antigravityAppendsSystemPrompt(result)
+                      ? Effect.void
+                      : Effect.fail(
+                          new EffectAcpErrors.AcpRequestError({
+                            code: -32601,
+                            method: "initialize",
+                            cause: new ProviderAdapterProfileInstructionError({
+                              reason: "negotiation_missing",
+                            }),
+                            errorMessage:
+                              "Antigravity does not advertise system prompt append for this agent profile.",
+                          }),
+                        ),
+                }),
             eagerMcpServers: ["t3-code"],
           }),
         )
@@ -400,6 +423,7 @@ export function makeAntigravityAcpAdapterFlavor(
     driver: ANTIGRAVITY_PROVIDER,
     runtimeHarness: "Antigravity",
     capabilities: AntigravityProviderCapabilities,
+    agentProfileInstructionChannel: "negotiated-session-system",
     supportsNativeGoals: options.supportsNativeGoals ?? Effect.succeed(false),
     // Agents that advertise HTTP MCP skip the stdio bridge process; others keep stdio.
     mcpOverHttp: true,

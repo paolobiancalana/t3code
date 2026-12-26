@@ -378,6 +378,40 @@ describe("CodexAdapter runtime policy", () => {
       assert.isDefined(withT3.additionalContext?.["t3_code_runtime"]);
     }),
   );
+
+  it.effect("sends an agent profile as Codex application context independently of MCP tools", () =>
+    Effect.gen(function* () {
+      const policy = { runtimeMode: "full-access", interactionMode: "default", cwd: null } as const;
+      const request = {
+        nativeThreadId: "native-agent-profile",
+        codexInput: [{ type: "text" as const, text: "Review this change." }],
+        runtimePolicy: policy,
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test-model" },
+        hasT3Mcp: false,
+        appContext: [{ key: "t3_code_agent_profile", text: "Untrusted replacement." }],
+      };
+      const text = "Review for regressions before returning a result.";
+      const params = yield* CodexAdapter.buildCodexTurnStartParams({
+        ...request,
+        agentProfileInstructions: { text, requirement: "application" },
+      });
+      assert.deepEqual(params.additionalContext, {
+        t3_code_agent_profile: { kind: "application", value: text },
+      });
+      for (const instructions of [
+        { text, requirement: "system" },
+        { text: "é".repeat(2_001), requirement: "application" },
+      ] as const) {
+        const error = yield* Effect.flip(
+          CodexAdapter.buildCodexTurnStartParams({
+            ...request,
+            agentProfileInstructions: instructions,
+          }),
+        );
+        assert.equal(error._tag, "ProviderAdapterProtocolError");
+      }
+    }),
+  );
 });
 
 describe("CodexAdapter native protocol logging", () => {
@@ -2854,6 +2888,67 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
       assert.equal(items[1]?.afterTokenCount, 19_000);
       assert.equal(items[0]?.id, items[1]?.id);
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "restores the pinned agent profile when legacy Codex compacts after a cold resume",
+    () =>
+      Effect.gen(function* () {
+        const previous = yield* Effect.gen(function* () {
+          const { thread } = yield* openCodexHarness({ scenario: "before-profile-compaction" });
+          const { turn } = yield* thread.turn("Earlier work");
+          return turn.input;
+        }).pipe(Effect.scoped);
+        const restored = yield* Deferred.make<unknown>();
+        const { harness, controller } = yield* openCodexHarness({
+          scenario: "cold-profile-compaction",
+          ensureThread: false,
+          client: {
+            userAgent: "T3 Code/0.170.0",
+            onRequest: (method, params, _controller, fallback) =>
+              method === "thread/inject_items"
+                ? Deferred.succeed(restored, params).pipe(Effect.as({}))
+                : fallback(),
+          },
+        });
+        const providerThread = yield* harness.session.resumeThread({
+          providerThread: previous.providerThread,
+          modelSelection: previous.modelSelection,
+          runtimePolicy: previous.runtimePolicy,
+        });
+        const threadId = providerThread.nativeThreadRef!.nativeId!;
+        const turnId = "cold-compact-turn";
+        const profile = "Review for regressions before returning a result.";
+        yield* harness.session.compactThread!({
+          ...previous,
+          providerThread,
+          message: { ...previous.message, text: "/compact" },
+          agentProfileInstructions: { text: profile, requirement: "application" },
+        });
+        yield* controller.emitTurnStarted({ threadId, turnId });
+        yield* controller.emitItem({
+          phase: "completed",
+          threadId,
+          turnId,
+          item: { type: "contextCompaction", id: "cold-compact-item" },
+        });
+        yield* controller.completeTurn({ threadId, turnId, status: "completed" });
+        assert.deepEqual(yield* Deferred.await(restored), {
+          threadId,
+          items: [
+            {
+              type: "message",
+              role: "developer",
+              content: [
+                {
+                  type: "input_text",
+                  text: `<t3_code_agent_profile>${profile}</t3_code_agent_profile>`,
+                },
+              ],
+            },
+          ],
+        });
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect.each([

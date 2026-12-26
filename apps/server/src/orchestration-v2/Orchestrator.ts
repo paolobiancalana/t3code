@@ -1,4 +1,5 @@
 import { graphemeSegmenter } from "@t3tools/shared/graphemes";
+import * as AgentRegistry from "../agentTeams/AgentRegistry.ts";
 
 import {
   type GuestShareId,
@@ -2115,6 +2116,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimePolicy = yield* RuntimePolicyV2;
+  const agentRegistry = yield* AgentRegistry.AgentRegistry;
   // Dispatch records the checkpoint root. ProviderTurnStartService discovers the live folders after commit.
   const resolveCheckpointCwd = (thread: OrchestrationV2AppThread, modelSelection: ModelSelection) =>
     runtimePolicy
@@ -6052,6 +6054,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (thread.lineage.sideChat && command.projectId !== thread.projectId) {
         return yield* reject("Side chats cannot change projects.");
       }
+      if (
+        command.projectId !== thread.projectId &&
+        (yield* agentRegistry.hasThreadBinding(thread.id).pipe(mapDispatchError(command)))
+      ) {
+        return yield* reject("Release the agent association before moving this thread.");
+      }
       if (thread.archivedAt !== null || thread.lineage.relationshipToParent === "subagent") {
         return yield* reject(
           "Only active threads outside a subagent session can change workspace.",
@@ -7480,6 +7488,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const thread = projection.thread;
     if (thread.deletedAt !== null) return yield* reject("is deleted.");
     if (thread.lineage.sideChat) return yield* reject("is a side chat and cannot change projects.");
+    if (
+      command.projectId !== thread.projectId &&
+      (yield* agentRegistry.hasThreadBinding(thread.id).pipe(mapDispatchError(command)))
+    ) {
+      return yield* reject(
+        "is associated with an agent. Release the association before moving it.",
+      );
+    }
     if (threadHasUnfinishedWork(projection)) {
       return yield* reject("still has work in progress. Finish or stop it first.");
     }
@@ -21874,6 +21890,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 export const layer: Layer.Layer<
   OrchestratorV2,
   never,
+  | AgentRegistry.AgentRegistry
   | BackgroundCompactions
   | CheckpointServiceV2
   | FileSystem.FileSystem

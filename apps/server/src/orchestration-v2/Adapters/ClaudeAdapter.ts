@@ -3090,6 +3090,7 @@ export function makeClaudeQueryOptions(input: {
    * CLAUDE_CODE_ENABLE_CFC=1. Claude Code still lets user and managed settings turn it off.
    */
   readonly claudeInChrome?: boolean;
+  readonly agentProfileInstructions?: ProviderAdapter.ProviderAdapterProfileInstructions;
 }): ClaudeAgentSdkQueryOptions {
   const compiledSelection = compileClaudeModelSelection(input.modelSelection, input.modelCatalog);
   const {
@@ -3257,6 +3258,9 @@ export function makeClaudeQueryOptions(input: {
               (deviceInstructions
                 ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
                 : "")),
+        ...(input.agentProfileInstructions === undefined
+          ? []
+          : [input.agentProfileInstructions.text]),
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
@@ -7438,6 +7442,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   return ProviderAdapter.ProviderAdapter.of({
     instanceId: adapterOptions.instanceId,
     driver: CLAUDE_PROVIDER,
+    agentProfileInstructionChannel: "system",
     getCapabilities: Effect.fn("ClaudeAdapter.getCapabilities")(function () {
       return Effect.succeed(ClaudeProviderCapabilities);
     }),
@@ -17092,6 +17097,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
             claudeInChrome,
+            ...(turnInput.agentProfileInstructions === undefined
+              ? {}
+              : { agentProfileInstructions: turnInput.agentProfileInstructions }),
           });
           if (shouldResume) {
             yield* adoptClaudeSessionTaskList({

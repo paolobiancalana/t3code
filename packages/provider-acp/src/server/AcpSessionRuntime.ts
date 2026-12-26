@@ -124,7 +124,7 @@ export interface AcpSessionRuntimeOptions {
   readonly authenticateOnAuthRequired?: boolean;
   readonly onInitialized?: (
     result: EffectAcpSchema.InitializeResponse,
-  ) => Effect.Effect<void, never>;
+  ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
   readonly acpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly httpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   /** Only for dedicated first-party flavors whose agent takes HTTP MCP servers without advertising them. */

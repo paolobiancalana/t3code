@@ -177,7 +177,10 @@ import {
   codexDecodedAudioBytes,
   isCodexAudio,
 } from "../../provider/CodexAudio.ts";
-import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
+import {
+  buildCodexAdditionalContext,
+  CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
+} from "../../provider/CodexDeveloperInstructions.ts";
 import {
   describeMcpElicitation,
   persistableCodexMcpTool,
@@ -1013,6 +1016,21 @@ function codexTurnTrigger(
   return undefined;
 }
 
+const codexAgentProfileContext = Effect.fn("CodexAdapter.agentProfileContext")(function* (
+  profile: ProviderAdapter.ProviderAdapterProfileInstructions | undefined,
+) {
+  if (profile === undefined) return undefined;
+  if (profile.requirement === "system") {
+    return yield* toProtocolError("Codex delivers agent profiles as application context.");
+  }
+  if (Buffer.byteLength(profile.text, "utf8") > CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES) {
+    return yield* toProtocolError(
+      `Codex agent profile instructions exceed ${CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES} UTF-8 bytes.`,
+    );
+  }
+  return { t3_code_agent_profile: { kind: "application" as const, value: profile.text } };
+});
+
 export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnStartParams")(
   function* (input: {
     readonly nativeThreadId: string;
@@ -1026,12 +1044,14 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
     readonly deviceToolsAvailable?: boolean;
     readonly homeWidgetsAvailable?: boolean;
     readonly subscriptionSharing?: boolean;
+    readonly agentProfileInstructions?: ProviderAdapter.ProviderAdapterTurnInput["agentProfileInstructions"];
     readonly appContext?: ProviderAdapter.ProviderAdapterTurnInput["appContext"];
     /** Set only for a model that offers Cyber Access; custom models never do. */
     readonly cyberAccess?: { readonly defaultProgram: string | undefined } | undefined;
     /** The user's `model_reasoning_summary` from the Codex config, when set. */
     readonly configuredReasoningSummary?: CodexSchema.V2ReasoningSummary;
   }) {
+    const profileContext = yield* codexAgentProfileContext(input.agentProfileInstructions);
     const { approvalPolicy, approvalsReviewer, sandboxPolicy } = yield* codexTurnPermissions(
       input.runtimePolicy,
     );
@@ -1083,9 +1103,15 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
     const additionalContext =
       t3Context === undefined &&
       workspaceContext === undefined &&
+      profileContext === undefined &&
       Object.keys(appContext).length === 0
         ? undefined
-        : { ...t3Context, ...workspaceContext, ...appContext };
+        : {
+            ...t3Context,
+            ...workspaceContext,
+            ...appContext,
+            ...profileContext,
+          };
     return yield* decodeCodexTurnStartParams({
       threadId: input.nativeThreadId,
       input: input.codexInput,
@@ -2658,6 +2684,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     checksVersionAtHandshake: adapterOptions.compatibility !== undefined,
     requiresInstallationWhileRunning: true,
     viewedIdlePolicy: adapterOptions.viewedIdlePolicy ?? codexViewedIdlePolicy,
+    agentProfileInstructionChannel: "application",
+    agentProfileInstructionByteLimit: CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
     getCapabilities: Effect.fn("CodexAdapter.getCapabilities")(function () {
       return Effect.succeed(CodexProviderCapabilities);
     }),
@@ -9566,6 +9594,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 (flags) => flags.homeWidgets,
               ),
               subscriptionSharing: adapterOptions.resolveRuntime !== undefined,
+              ...(turnInput.agentProfileInstructions === undefined
+                ? {}
+                : { agentProfileInstructions: turnInput.agentProfileInstructions }),
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
             });
@@ -10396,6 +10427,15 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           compactThread: Effect.fn("CodexAdapter.compactThread")(
             function* (turnInput) {
               const threadId = yield* getNativeThreadId(turnInput.providerThread);
+              const profileContext = yield* codexAgentProfileContext(
+                turnInput.agentProfileInstructions,
+              );
+              // After a cold resume, no turn/start has seeded the context that older Codex drops.
+              if (!compactionKeepsAdditionalContext && profileContext !== undefined) {
+                yield* Ref.update(additionalContextByThread, (current) =>
+                  new Map(current).set(threadId, { ...current.get(threadId), ...profileContext }),
+                );
+              }
               yield* Ref.update(pendingRootTurns, (current) =>
                 new Map(current).set(threadId, { turnInput }),
               );

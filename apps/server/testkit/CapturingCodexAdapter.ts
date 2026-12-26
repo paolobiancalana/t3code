@@ -26,13 +26,13 @@ export interface CapturedTurn {
   readonly threadId: ThreadId;
   readonly providerThreadId: ProviderThreadId;
   readonly text: string;
+  readonly agentProfileInstructions?: ProviderAdapter.ProviderAdapterProfileInstructions;
 }
 
-const driver = ProviderDriverKind.make("codex");
-const instanceId = ProviderInstanceId.make("codex");
-
-const unimplemented = (detail: string) =>
-  Effect.fail(new ProviderAdapter.ProviderAdapterProtocolError({ driver, detail }));
+const defaultIdentity = {
+  driver: ProviderDriverKind.make("codex"),
+  instanceId: ProviderInstanceId.make("codex"),
+};
 
 /**
  * A Codex-shaped adapter that records every turn's input text and completes
@@ -43,17 +43,20 @@ export const makeCapturingCodexAdapter = (
   options: {
     readonly response: string;
     readonly modelSelection: ModelSelection;
+    readonly providerIdentity?: typeof defaultIdentity;
     /** Holds each turn open until this completes, so a test can act mid-turn. */
     readonly holdTurn?: Effect.Effect<void>;
   },
 ) =>
   ({
-    instanceId,
-    driver,
+    ...(options.providerIdentity ?? defaultIdentity),
     getCapabilities: () => Effect.succeed(CodexAdapterSupport.CodexProviderCapabilities),
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
     openSession: (sessionInput) =>
       Effect.gen(function* () {
+        const { driver, instanceId } = options.providerIdentity ?? defaultIdentity;
+        const unimplemented = (detail: string) =>
+          Effect.fail(new ProviderAdapter.ProviderAdapterProtocolError({ driver, detail }));
         const events = yield* PubSub.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         const heldTurns = new Map<
           ProviderTurnId,
@@ -188,6 +191,9 @@ export const makeCapturingCodexAdapter = (
                   threadId: turnInput.threadId,
                   providerThreadId: turnInput.providerThread.id,
                   text: turnInput.message.text,
+                  ...(turnInput.agentProfileInstructions === undefined
+                    ? {}
+                    : { agentProfileInstructions: turnInput.agentProfileInstructions }),
                 },
               ]);
               if (options.holdTurn !== undefined) {

@@ -226,6 +226,7 @@ interface ClaudeTurnOptions {
   readonly inlineContextLength?: number;
   readonly createdBy?: ProviderAdapter.ProviderAdapterTurnMessage["createdBy"];
   readonly creationSource?: ProviderAdapter.ProviderAdapterTurnMessage["creationSource"];
+  readonly agentProfileInstructions?: ProviderAdapter.ProviderAdapterTurnInput["agentProfileInstructions"];
 }
 
 // A Claude home holding a saved conversation for each id, so resumeThread accepts them.
@@ -359,6 +360,9 @@ const makeClaudeHarness = Effect.fn("ClaudeAdapter.test.makeHarness")(function* 
         ...(opts.inlineContextLength === undefined
           ? {}
           : { inlineContextLength: opts.inlineContextLength }),
+        ...(opts.agentProfileInstructions === undefined
+          ? {}
+          : { agentProfileInstructions: opts.agentProfileInstructions }),
       } satisfies ProviderAdapter.ProviderAdapterTurnInput;
     });
 
@@ -1236,6 +1240,23 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
           Effect.provideService(HostProcess.HomeDirectory, home),
         );
         assert.deepInclude(fromHome.settings, { skillOverrides: { lint: "off" } });
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each(["system", "application"] as const)(
+    "appends %s agent profile instructions to the SDK system prompt",
+    (requirement) =>
+      Effect.gen(function* () {
+        const profileText = "Review every finding against the acceptance criteria.";
+        const h = yield* makeClaudeHarness();
+        yield* h.startTurn("Review this", {
+          agentProfileInstructions: { text: profileText, requirement },
+        });
+        const prompt = h.claude.latestOptions()?.systemPrompt;
+        assert.include(
+          typeof prompt === "object" && "append" in prompt ? prompt.append : undefined,
+          profileText,
+        );
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 

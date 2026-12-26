@@ -6,7 +6,14 @@ import {
   TeamAgent,
   TeamAgentId,
 } from "@t3tools/contracts/agentProfile";
-import { PositiveInt, ThreadId, TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
+import {
+  IsoDateTime,
+  PositiveInt,
+  ProviderThreadId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "@t3tools/contracts/baseSchemas";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES } from "@t3tools/contracts/orchestrationV2";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -29,6 +36,8 @@ const rejections = {
   thread_ineligible: "The thread must be an idle primary thread in the team's project.",
   thread_bound: "The agent or thread already has a different association.",
   thread_busy: "The thread has unfinished work or a pending request.",
+  profile_unavailable: "The agent profile is unavailable or blocked.",
+  fresh_context_required: "Use /clear to apply the agent association in a new conversation.",
 } as const;
 
 export class AgentRegistryRejected extends Schema.TaggedError<AgentRegistryRejected>()(
@@ -62,6 +71,20 @@ const ReviseProfile = Schema.Struct({
   profile: AgentProfile,
 });
 const RevisionKey = Schema.Struct({ agentId: TeamAgentId, revision: PositiveInt });
+interface ProviderThreadProfileInput {
+  readonly threadId: ThreadId;
+  readonly providerThreadId: ProviderThreadId;
+  readonly hasNativeConversation: boolean;
+}
+interface ResolvedProviderThreadProfile {
+  readonly revision: AgentProfileRevision;
+  readonly needsPin: boolean;
+}
+interface PinProviderThreadProfileInput {
+  readonly threadId: ThreadId;
+  readonly providerThreadId: ProviderThreadId;
+  readonly revision: typeof RevisionKey.Type;
+}
 const ProfileJson = Schema.fromJsonString(AgentProfile);
 const RevisionRow = Schema.Struct({ ...AgentProfileRevision.fields, profile: ProfileJson });
 
@@ -94,6 +117,15 @@ export class AgentRegistry extends Context.Service<
       agentId: TeamAgentId,
       expectedThreadId: ThreadId,
     ) => Effect.Effect<TeamAgent, RegistryError>;
+    readonly resolveProviderThreadProfile: (
+      input: ProviderThreadProfileInput,
+    ) => Effect.Effect<Option.Option<ResolvedProviderThreadProfile>, RegistryError>;
+    readonly pinProviderThreadProfile: (
+      input: PinProviderThreadProfileInput,
+    ) => Effect.Effect<void, RegistryError>;
+    readonly hasThreadBinding: (
+      threadId: ThreadId,
+    ) => Effect.Effect<boolean, AgentRegistryStorageError>;
   }
 >()("t3/agentTeams/AgentRegistry") {}
 
@@ -131,6 +163,32 @@ const make = Effect.gen(function* () {
       SELECT agent_id AS "agentId", revision, profile_json AS "profile",
         created_at AS "createdAt", created_by AS "createdBy"
       FROM agent_profile_revisions WHERE agent_id = ${agentId} AND revision = ${revision}
+    `,
+  });
+  const findProviderThreadProfile = SqlSchema.findOneOption({
+    Request: Schema.Struct({ threadId: ThreadId, providerThreadId: ProviderThreadId }),
+    Result: Schema.Struct({
+      agentId: Schema.NullOr(TeamAgentId),
+      pinnedAgentId: Schema.NullOr(TeamAgentId),
+      revision: Schema.NullOr(PositiveInt),
+      profile: Schema.NullOr(ProfileJson),
+      createdAt: Schema.NullOr(IsoDateTime),
+      createdBy: Schema.NullOr(TrimmedNonEmptyString),
+    }),
+    execute: ({ threadId, providerThreadId }) => sql`
+      SELECT agent.id AS "agentId", pinned.agent_id AS "pinnedAgentId", saved.revision,
+        saved.profile_json AS "profile", saved.created_at AS "createdAt", saved.created_by AS "createdBy"
+      FROM (SELECT ${threadId} AS thread_id) AS target
+      LEFT JOIN team_agents AS agent ON agent.thread_id = target.thread_id
+      LEFT JOIN agent_provider_thread_profiles AS pinned ON pinned.provider_thread_id = ${providerThreadId}
+      LEFT JOIN agent_teams AS team ON team.id = agent.team_id
+      LEFT JOIN projection_projects AS project ON project.project_id = team.project_id AND project.deleted_at IS NULL
+      LEFT JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = agent.thread_id
+      LEFT JOIN agent_profile_revisions AS saved
+        ON saved.agent_id = agent.id AND saved.revision = COALESCE(pinned.revision, agent.current_revision)
+        AND project.project_id = thread.project_id
+        AND thread.archived_at IS NULL AND thread.deleted_at IS NULL AND agent.retired_at IS NULL
+      WHERE agent.id IS NOT NULL OR pinned.agent_id IS NOT NULL
     `,
   });
 
@@ -299,6 +357,69 @@ const make = Effect.gen(function* () {
     sql.withTransaction,
     Effect.mapError(registryError),
   );
+  const resolveProviderThreadProfile = Effect.fn("AgentRegistry.resolveProviderThreadProfile")(
+    function* (input: ProviderThreadProfileInput) {
+      const row = yield* findProviderThreadProfile({
+        threadId: input.threadId,
+        providerThreadId: input.providerThreadId,
+      });
+      if (Option.isNone(row)) return Option.none();
+      const saved = row.value;
+      if (
+        saved.pinnedAgentId === null
+          ? input.hasNativeConversation
+          : saved.pinnedAgentId !== saved.agentId
+      ) {
+        return yield* new AgentRegistryRejected({ reason: "fresh_context_required" });
+      }
+      if (
+        saved.agentId === null ||
+        saved.revision === null ||
+        saved.profile === null ||
+        saved.createdAt === null ||
+        saved.createdBy === null
+      ) {
+        return yield* new AgentRegistryRejected({ reason: "profile_unavailable" });
+      }
+      return Option.some({
+        needsPin: saved.pinnedAgentId === null,
+        revision: {
+          agentId: saved.agentId,
+          revision: saved.revision,
+          profile: saved.profile,
+          createdAt: saved.createdAt,
+          createdBy: saved.createdBy,
+        } satisfies AgentProfileRevision,
+      });
+    },
+    NodeSqliteClient.readOnly,
+    Effect.mapError(registryError),
+  );
+  const pinProviderThreadProfile = Effect.fn("AgentRegistry.pinProviderThreadProfile")(function* ({
+    threadId,
+    providerThreadId,
+    revision: { agentId, revision },
+  }: PinProviderThreadProfileInput) {
+    const rows = yield* sql`
+        INSERT INTO agent_provider_thread_profiles (provider_thread_id, agent_id, revision)
+        SELECT ${providerThreadId}, agent.id, ${revision}
+        FROM team_agents AS agent
+        JOIN agent_teams AS team ON team.id = agent.team_id
+        JOIN projection_projects AS project ON project.project_id = team.project_id
+        JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = agent.thread_id
+        WHERE agent.id = ${agentId} AND thread.thread_id = ${threadId}
+          AND agent.retired_at IS NULL AND project.deleted_at IS NULL
+          AND thread.project_id = team.project_id
+          AND thread.archived_at IS NULL AND thread.deleted_at IS NULL
+        ON CONFLICT (provider_thread_id) DO UPDATE SET revision = excluded.revision
+          WHERE agent_provider_thread_profiles.agent_id = excluded.agent_id
+            AND agent_provider_thread_profiles.revision = excluded.revision
+        RETURNING provider_thread_id
+      `;
+    if (rows.length === 0) {
+      return yield* new AgentRegistryRejected({ reason: "profile_unavailable" });
+    }
+  }, Effect.mapError(registryError));
 
   return AgentRegistry.of({
     createTeam,
@@ -311,6 +432,12 @@ const make = Effect.gen(function* () {
     reviseProfile,
     adoptThread,
     releaseThread,
+    resolveProviderThreadProfile,
+    pinProviderThreadProfile,
+    hasThreadBinding: Effect.fn("AgentRegistry.hasThreadBinding")(function* (threadId) {
+      const rows = yield* sql`SELECT 1 FROM team_agents WHERE thread_id = ${threadId}`;
+      return rows.length > 0;
+    }, Effect.mapError(storageError)),
   });
 });
 

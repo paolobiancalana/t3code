@@ -345,6 +345,18 @@ export class ProviderAdapterCapabilitiesError extends Schema.TaggedError<Provide
   }
 }
 
+export class ProviderAdapterProfileInstructionError extends Schema.TaggedError<ProviderAdapterProfileInstructionError>()(
+  "ProviderAdapterProfileInstructionError",
+  {
+    reason: Schema.Literals([
+      "unsupported",
+      "system_unavailable",
+      "size_limit",
+      "negotiation_missing",
+    ]),
+  },
+) {}
+
 export class ProviderAdapterOpenSessionError extends Schema.TaggedError<ProviderAdapterOpenSessionError>()(
   "ProviderAdapterOpenSessionError",
   {
@@ -647,6 +659,11 @@ export const ProviderAdapterError = Schema.Union([
 ]);
 export type ProviderAdapterError = typeof ProviderAdapterError.Type;
 
+export interface ProviderAdapterProfileInstructions {
+  readonly text: string;
+  readonly requirement: "system" | "application";
+}
+
 export interface ProviderAdapterOpenSessionInput {
   readonly threadId: ThreadId;
   readonly providerSessionId: ProviderSessionId;
@@ -660,6 +677,7 @@ export interface ProviderAdapterOpenSessionInput {
   readonly backgroundCompaction?: Effect.Effect<boolean>;
   readonly resumeFromSession?: OrchestrationV2ProviderSession;
   readonly initialNativeThreadId?: string;
+  readonly agentProfileInstructions?: ProviderAdapterProfileInstructions;
   /**
    * Fail when `initialNativeThreadId` cannot be loaded instead of opening another session. For a
    * caller with nothing to carry into a replacement: a history read, or an import T3 holds no copy of.
@@ -702,6 +720,7 @@ export interface ProviderAdapterTurnInput {
   readonly onPromptOffer?: Effect.Effect<void, ProviderAdapterTurnStartError>;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapterRuntimePolicy;
+  readonly agentProfileInstructions?: ProviderAdapterProfileInstructions;
   readonly appContext?: ReadonlyArray<{
     readonly key: string;
     readonly text: string;
@@ -1188,6 +1207,11 @@ export class ProviderAdapter extends Context.Service<
     readonly preload?: Effect.Effect<void>;
     /** Captured before opening each runtime. */
     readonly viewedIdlePolicy?: () => ViewedIdlePolicy;
+    readonly agentProfileInstructionChannel?:
+      | "application"
+      | "system"
+      | "negotiated-session-system";
+    readonly agentProfileInstructionByteLimit?: number;
     readonly getCapabilities: () => Effect.Effect<
       OrchestrationV2ProviderCapabilities,
       ProviderAdapterError

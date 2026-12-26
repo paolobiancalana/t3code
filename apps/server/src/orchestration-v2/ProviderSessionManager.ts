@@ -295,6 +295,7 @@ export interface ProviderSessionManagerV2Shape {
     readonly modelSelection: ModelSelection;
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
     readonly expectedDriver?: ProviderDriverKind;
+    readonly agentProfileInstructions?: ProviderAdapter.ProviderAdapterProfileInstructions | null;
     readonly initialTurnAllowsPromptSuggestions?: boolean;
     readonly resumeFromSession?: OrchestrationV2ProviderSession;
     readonly initialNativeThreadId?: string;
@@ -398,6 +399,11 @@ export class ProviderSessionManagerV2 extends Context.Service<
 
 interface LiveSessionEntry {
   readonly openedCwd: string | null;
+  readonly agentProfileInstructionChannel: ProviderAdapter.ProviderAdapter["Service"]["agentProfileInstructionChannel"];
+  readonly agentProfileInstructionByteLimit: number | undefined;
+  readonly sessionProfileInstructions:
+    | ProviderAdapter.ProviderAdapterProfileInstructions
+    | undefined;
   readonly attachedThreadIds: ReadonlySet<ThreadId>;
   readonly lastDetachedThreadId?: ThreadId;
   readonly loadedProviderThreadKeyByThread: ReadonlyMap<ThreadId, string>;
@@ -4066,6 +4072,32 @@ export const layerWithOptions = (
           ),
         );
 
+      const checkProfileChannel = (
+        input: Parameters<ProviderSessionManagerV2Shape["open"]>[0],
+        channel: LiveSessionEntry["agentProfileInstructionChannel"],
+        byteLimit: number | undefined,
+      ) => {
+        const profile = input.agentProfileInstructions;
+        if (profile == null) return Effect.void;
+        const reason =
+          channel === undefined
+            ? "unsupported"
+            : channel === "application" && profile.requirement === "system"
+              ? "system_unavailable"
+              : byteLimit !== undefined && Buffer.byteLength(profile.text, "utf8") > byteLimit
+                ? "size_limit"
+                : undefined;
+        return reason === undefined
+          ? Effect.void
+          : Effect.fail(
+              new ProviderSessionOpenError({
+                instanceId: input.modelSelection.instanceId,
+                providerSessionId: input.providerSessionId,
+                cause: new ProviderAdapter.ProviderAdapterProfileInstructionError({ reason }),
+              }),
+            );
+      };
+
       return ProviderSessionManagerV2.of({
         shutdown,
         checkCompatible: Effect.fn("ProviderSessionManagerV2.checkCompatible")(function* (input) {
@@ -4104,6 +4136,11 @@ export const layerWithOptions = (
               };
               if (existing !== undefined) {
                 yield* checkDriver(target, existing.runtime.driver);
+                yield* checkProfileChannel(
+                  input,
+                  existing.agentProfileInstructionChannel,
+                  existing.agentProfileInstructionByteLimit,
+                );
               }
               if (existing?.runtime.releaseOnNetworkChange) {
                 const now = yield* internetAddress;
@@ -4137,9 +4174,17 @@ export const layerWithOptions = (
                 !existing.supportsMultipleProviderThreads &&
                 existing.attachedThreadIds.has(input.threadId) &&
                 existing.openedCwd !== cwd;
+              const sessionProfileChanged =
+                existing?.agentProfileInstructionChannel === "negotiated-session-system" &&
+                input.agentProfileInstructions !== undefined &&
+                (existing.sessionProfileInstructions?.text !==
+                  input.agentProfileInstructions?.text ||
+                  existing.sessionProfileInstructions?.requirement !==
+                    input.agentProfileInstructions?.requirement);
               if (
                 existing &&
                 (workspaceChanged ||
+                  sessionProfileChanged ||
                   (existing.superseded && (yield* Deferred.isDone(existing.superseded))))
               ) {
                 // Pins such as a listening dev server must not keep a new turn on a stale catalog or directory.
@@ -4148,16 +4193,19 @@ export const layerWithOptions = (
                   reason: "manual_shutdown",
                   detail: workspaceChanged
                     ? "The thread's working directory changed."
-                    : `Provider instance ${existing.runtime.instanceId} was reconfigured.`,
+                    : sessionProfileChanged
+                      ? "The agent profile for this session changed."
+                      : `Provider instance ${existing.runtime.instanceId} was reconfigured.`,
                   keepIfBusyOtherThan: { providerThreadIds: [], throughRunOrdinal: 0 },
                 });
                 existing = (yield* Ref.get(sessions)).get(key);
-                if (workspaceChanged && existing !== undefined) {
+                if ((workspaceChanged || sessionProfileChanged) && existing !== undefined) {
                   return yield* new ProviderSessionOpenError({
                     instanceId: target.instanceId,
                     providerSessionId: target.providerSessionId,
-                    cause:
-                      "The session is still busy in the previous working directory. Retry when the turn finishes.",
+                    cause: sessionProfileChanged
+                      ? "The session still has an older agent profile. Retry when the turn finishes."
+                      : "The session is still busy in the previous working directory. Retry when the turn finishes.",
                   });
                 }
               }
@@ -4187,6 +4235,15 @@ export const layerWithOptions = (
 
               const adapter = yield* lookupAdapter(target);
               yield* checkDriver(target, adapter.driver);
+              yield* checkProfileChannel(
+                input,
+                adapter.agentProfileInstructionChannel,
+                adapter.agentProfileInstructionByteLimit,
+              );
+              const sessionProfileInstructions =
+                adapter.agentProfileInstructionChannel === "negotiated-session-system"
+                  ? (input.agentProfileInstructions ?? undefined)
+                  : undefined;
               const prepared = yield* prepareMcpSession(
                 input.threadId,
                 input.modelSelection.instanceId,
@@ -4236,6 +4293,9 @@ export const layerWithOptions = (
                       input.initialTurnAllowsPromptSuggestions === true,
                     promptSuggestions: promptSuggestionsEnabled,
                     backgroundCompaction: backgroundCompactionEnabled,
+                    ...(sessionProfileInstructions === undefined
+                      ? {}
+                      : { agentProfileInstructions: sessionProfileInstructions }),
                     ...(input.resumeFromSession === undefined
                       ? {}
                       : { resumeFromSession: input.resumeFromSession }),
@@ -4303,6 +4363,9 @@ export const layerWithOptions = (
                   .supportsMultipleProviderThreadsPerSession;
               const entry: LiveSessionEntry = {
                 openedCwd: cwd,
+                agentProfileInstructionChannel: adapter.agentProfileInstructionChannel,
+                agentProfileInstructionByteLimit: adapter.agentProfileInstructionByteLimit,
+                sessionProfileInstructions,
                 attachedThreadIds: new Set([input.threadId]),
                 loadedProviderThreadKeyByThread: new Map(),
                 mcpCredentialIdByThread:

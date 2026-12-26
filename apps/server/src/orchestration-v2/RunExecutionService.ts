@@ -732,6 +732,7 @@ export type RunExecutionServiceV2Error = typeof RunExecutionServiceV2Error.Type;
 export interface RunExecutionServiceV2StartRootRunInput {
   readonly commandId: CommandId;
   readonly appThread: OrchestrationV2AppThread;
+  readonly agentProfileInstructions?: ProviderAdapter.ProviderAdapterProfileInstructions;
   readonly providerSessionId: ProviderSessionId;
   readonly session: ProviderAdapter.ProviderAdapterSessionRuntime;
   readonly run: OrchestrationV2Run;
@@ -2826,6 +2827,9 @@ export const layer: Layer.Layer<
           message: input.message,
           modelSelection: input.modelSelection,
           runtimePolicy: input.runtimePolicy,
+          ...(input.agentProfileInstructions === undefined
+            ? {}
+            : { agentProfileInstructions: input.agentProfileInstructions }),
           ...(appContext.length === 0 ? {} : { appContext }),
           ...(input.readLatestProviderTurnOrdinal === undefined
             ? {}

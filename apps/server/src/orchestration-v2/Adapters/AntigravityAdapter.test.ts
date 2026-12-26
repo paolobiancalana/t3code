@@ -28,11 +28,13 @@ import {
   type FakeAcpRuntimeController,
   type FakeAcpRuntimeOptions,
 } from "@t3tools/provider-acp/testing";
+import { providerProfileInstructionFailure } from "@t3tools/provider-core/server/failure";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
 import {
@@ -57,12 +59,16 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ServerConfig from "../../config.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import { makeAntigravityAcpRuntime } from "../../provider/acp/AntigravityAcpSupport.ts";
 import { normalizeAntigravitySessionUpdate } from "../../provider/acp/AntigravityProtocol.ts";
 import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../../provider/antigravityAuthSupport.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
@@ -3344,6 +3350,158 @@ describe("AntigravityAdapter workspace change", () => {
 });
 
 describe("AntigravityAdapter session system prompt", () => {
+  const profileInstructions = {
+    text: "Follow the team's review checklist.",
+    requirement: "system",
+  } as const;
+  const decodeRequest = Schema.decodeUnknownSync(
+    Schema.fromJsonString(
+      Schema.Struct({
+        id: Schema.optionalKey(Schema.Union([Schema.Number, Schema.String])),
+        method: Schema.String,
+        params: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+      }),
+    ),
+  );
+  const makeProfileAdapter = Effect.fn("makeProfileAdapter")(function* (
+    supportsSystemPrompt: boolean,
+  ) {
+    const requests: Array<ReturnType<typeof decodeRequest>> = [];
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const initialized = agyInit("1.5.26");
+    const responses: Readonly<Record<string, unknown>> = {
+      initialize: supportsSystemPrompt
+        ? {
+            ...initialized,
+            agentCapabilities: {
+              ...initialized.agentCapabilities,
+              _meta: { antigravity: { systemPrompt: { append: true } } },
+            },
+          }
+        : initialized,
+      authenticate: {},
+      "session/new": { sessionId: SESSION_ID },
+      "session/resume": {},
+      "session/set_config_option": { configOptions: [] },
+    };
+    const childProcessSpawner = ChildProcessSpawner.make(() =>
+      Effect.gen(function* () {
+        const output = yield* Queue.unbounded<Uint8Array>();
+        const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+        const close = Deferred.succeed(exited, ChildProcessSpawner.ExitCode(0)).pipe(
+          Effect.andThen(Queue.shutdown(output)),
+          Effect.asVoid,
+        );
+        yield* Effect.addFinalizer(() => close);
+        return ChildProcessSpawner.makeHandle({
+          pid: ChildProcessSpawner.ProcessId(900_000_004),
+          exitCode: Deferred.await(exited),
+          exitStatus: Effect.map(Deferred.await(exited), (code) => ({ _tag: "Exited", code })),
+          isRunning: Effect.map(Deferred.isDone(exited), (done) => !done),
+          kill: () => close,
+          unref: Effect.succeed(Effect.void),
+          stdin: Sink.forEach((chunk: Uint8Array) =>
+            Effect.forEach(
+              decoder.decode(chunk).split("\n").filter(Boolean),
+              (line) => {
+                const request = decodeRequest(line);
+                if (request.id === undefined) return Effect.void;
+                requests.push(request);
+                const result = responses[request.method];
+                const reply =
+                  result === undefined
+                    ? { error: { code: -32601, message: `Unscripted method: ${request.method}` } }
+                    : { result };
+                return Queue.offer(
+                  output,
+                  encoder.encode(encodeJson({ jsonrpc: "2.0", id: request.id, ...reply }) + "\n"),
+                );
+              },
+              { discard: true },
+            ),
+          ),
+          stdout: Stream.fromQueue(output),
+          stderr: Stream.empty,
+          all: Stream.empty,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+        });
+      }),
+    );
+    const instanceId = ProviderInstanceId.make("antigravity-profile-test");
+    const adapter = yield* makeAntigravityAdapter({
+      instanceId,
+      selfInvocation: yield* resolveSelfInvocation(),
+      makeRuntime: (input) =>
+        makeAntigravityAcpRuntime({
+          ...input,
+          childProcessSpawner,
+          spawn: { command: "mock-antigravity", args: [] },
+        }),
+      withProcess: (_stop, task) => task,
+      defaultModel: Effect.undefined,
+    });
+    const open = (resume = false) =>
+      adapter.openSession({
+        threadId: ThreadId.make("thread-antigravity-profile"),
+        providerSessionId: ProviderSessionId.make("provider-session-antigravity-profile"),
+        modelSelection: { instanceId, model: "gemini-test-low" },
+        runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        }),
+        agentProfileInstructions: profileInstructions,
+        ...(resume ? { initialNativeThreadId: SESSION_ID, requireExistingSession: true } : {}),
+      });
+    return { adapter, open, requests };
+  });
+
+  it.effect.each([
+    { method: "session/new", resume: false },
+    { method: "session/resume", resume: true },
+  ])("appends profile and PR instructions on $method", ({ method, resume }) =>
+    Effect.gen(function* () {
+      const { adapter, open, requests } = yield* makeProfileAdapter(true);
+      assert.equal(adapter.agentProfileInstructionChannel, "negotiated-session-system");
+      yield* open(resume);
+      assert.deepEqual(
+        requests.slice(0, 3).map((request) => request.method),
+        ["initialize", "authenticate", method],
+      );
+      const params = requests[2]?.params;
+      const meta =
+        typeof params === "object" && params !== null && "_meta" in params
+          ? params._meta
+          : undefined;
+      assert.deepEqual(meta, {
+        antigravity: {
+          eagerMcpServers: ["t3-code"],
+          systemPrompt: {
+            append: [PULL_REQUEST_LINKING_INSTRUCTIONS, profileInstructions.text].join("\n\n"),
+          },
+        },
+      });
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("rejects a managed session before setup when system prompt append is absent", () =>
+    Effect.gen(function* () {
+      const { open, requests } = yield* makeProfileAdapter(false);
+      const error = yield* open().pipe(Effect.flip);
+      assert.instanceOf(error, ProviderAdapter.ProviderAdapterOpenSessionError);
+      assert.instanceOf(error.cause, EffectAcpErrors.AcpRequestError);
+      assert.equal(error.cause.method, "initialize");
+      assert.include(error.cause.message, "does not advertise system prompt append");
+      assert.include(providerProfileInstructionFailure(error), "Antigravity");
+      assert.deepEqual(
+        requests.map((request) => request.method),
+        ["initialize"],
+      );
+    }).pipe(Effect.provide(layerSession)),
+  );
+
   it.effect(
     "carries PR linking once per turn on 1.5.1, which does not advertise a system prompt append",
     () =>

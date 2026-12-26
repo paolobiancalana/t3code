@@ -106,14 +106,17 @@ import { canSuggestPrompt } from "@t3tools/provider-core/server/promptSuggestion
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { joinWaitingSteers, restartSteerPrompt } from "./restartSteerPrompt.ts";
+import * as AgentRegistry from "../agentTeams/AgentRegistry.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import {
+  AGENT_PROFILE_INSTRUCTION_FAILURE_CODE,
   ContextHandoffBackgroundWorkError,
   knownProviderFailureMessage,
   makeProviderFailure,
+  providerProfileInstructionFailure,
 } from "@t3tools/provider-core/server/failure";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
@@ -467,6 +470,7 @@ export class ProviderTurnStartServiceV2 extends Context.Service<
 export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
   never,
+  | AgentRegistry.AgentRegistry
   | BackgroundCompactionService.BackgroundCompactions
   | DelegateLaunches.DelegateLaunches
   | EventSink.EventSinkV2
@@ -491,6 +495,7 @@ export const layer: Layer.Layer<
 > = Layer.effect(
   ProviderTurnStartServiceV2,
   Effect.gen(function* () {
+    const agentRegistry = yield* AgentRegistry.AgentRegistry;
     const launches = yield* DelegateLaunches.DelegateLaunches;
     const eventSink = yield* EventSink.EventSinkV2;
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
@@ -1364,6 +1369,9 @@ export const layer: Layer.Layer<
                 message: failed.message ?? startFailureMessage(failed.error),
                 class: "provider_error",
                 code: failed.code,
+                ...(failed.code === AGENT_PROFILE_INSTRUCTION_FAILURE_CODE
+                  ? { retryable: false }
+                  : {}),
               }),
             },
           });
@@ -1661,6 +1669,31 @@ export const layer: Layer.Layer<
       }
       const resolvedRuntimePolicy = resolvedPolicy.success;
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
+      const agentProfileResult = yield* Effect.result(
+        agentRegistry.resolveProviderThreadProfile({
+          threadId,
+          providerThreadId: providerThread.id,
+          hasNativeConversation:
+            providerThread.nativeThreadRef !== null || providerThread.forkedFrom !== null,
+        }),
+      );
+      if (agentProfileResult._tag === "Failure") {
+        yield* settleStartFailure({
+          signal: "agent-profile-unavailable",
+          title: "Could not apply the agent profile",
+          error: agentProfileResult.failure,
+          message: agentProfileResult.failure.message,
+        });
+        return;
+      }
+      const agentProfile = Option.getOrUndefined(agentProfileResult.success);
+      const agentProfileInstructions: ProviderAdapter.ProviderAdapterProfileInstructions | null =
+        agentProfile === undefined
+          ? null
+          : {
+              text: agentProfile.revision.profile.instructions,
+              requirement: agentProfile.revision.profile.instructionRequirement,
+            };
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,
       );
@@ -1802,6 +1835,7 @@ export const layer: Layer.Layer<
           providerSessionId,
           modelSelection: run.modelSelection,
           runtimePolicy: resolvedRuntimePolicy,
+          agentProfileInstructions,
           expectedDriver: providerThread.nativeThreadRef?.driver ?? providerThread.driver,
           ...(existingSessionProjection === undefined
             ? {}
@@ -1818,6 +1852,17 @@ export const layer: Layer.Layer<
       );
       if (sessionResult._tag === "Failure") {
         const failure = sessionResult.failure;
+        const incompatibleProfile = providerProfileInstructionFailure(failure);
+        if (incompatibleProfile !== undefined) {
+          yield* settleStartFailure({
+            signal: "agent-profile-provider-incompatible",
+            title: "Could not apply the agent profile",
+            error: failure,
+            message: incompatibleProfile,
+            code: AGENT_PROFILE_INSTRUCTION_FAILURE_CODE,
+          });
+          return;
+        }
         const requiresSignIn =
           "cause" in failure &&
           isProviderAdapterOpenSessionError(failure.cause) &&
@@ -3193,6 +3238,24 @@ export const layer: Layer.Layer<
       if (!(yield* isCurrentAttemptInStatus("starting"))) {
         return;
       }
+      if (agentProfile?.needsPin === true) {
+        const pin = yield* Effect.result(
+          agentRegistry.pinProviderThreadProfile({
+            threadId,
+            providerThreadId: providerThread.id,
+            revision: agentProfile.revision,
+          }),
+        );
+        if (pin._tag === "Failure") {
+          yield* settleStartFailure({
+            signal: "agent-profile-pin-failed",
+            title: "Could not record the agent profile",
+            error: pin.failure,
+            message: pin.failure.message,
+          });
+          return;
+        }
+      }
       const now = yield* DateTime.now;
       const handoffContext = resumedHandoffContext ?? handoffContextForThread(loadedProviderThread);
       const { sameNativeThread, handoffUsage, deliveredItemIds, acceptedAttempts, budget } =
@@ -3893,6 +3956,7 @@ export const layer: Layer.Layer<
           baseline,
         ),
         recoverLostNativeSession,
+        ...(agentProfileInstructions === null ? {} : { agentProfileInstructions }),
         loadInheritedBackgroundTurnItems: runControls.loadInheritedBackgroundTurnItems,
         ...(!pendingBackgroundTasks?.length
           ? {}

@@ -303,6 +303,7 @@ const NATIVE_GOAL_TERMINAL_MARKER = /<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->/;
 export interface AcpAdapterRuntimeInput {
   readonly cwd: string;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
+  readonly agentProfileInstructions?: ProviderAdapter.ProviderAdapterProfileInstructions;
   readonly extraRoots?: ReadonlyArray<string>;
   readonly mcpServers: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly acpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
@@ -515,6 +516,7 @@ export interface AcpAdapterFlavor {
   ) => Effect.Effect<string, never, ChildProcessSpawner.ChildProcessSpawner>;
   readonly driver: ProviderDriverKind;
   readonly capabilities: OrchestrationV2ProviderCapabilities;
+  readonly agentProfileInstructionChannel?: ProviderAdapter.ProviderAdapter["Service"]["agentProfileInstructionChannel"];
   readonly supportsNativeGoals?: Effect.Effect<boolean>;
   readonly clientCapabilitiesMeta?: NonNullable<
     EffectAcpSchema.InitializeRequest["clientCapabilities"]
@@ -2890,6 +2892,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
   return ProviderAdapter.ProviderAdapter.of({
     instanceId: options.instanceId,
     driver,
+    ...(flavor.agentProfileInstructionChannel === undefined
+      ? {}
+      : { agentProfileInstructionChannel: flavor.agentProfileInstructionChannel }),
     checksVersionAtHandshake: flavor.checksVersionAtHandshake === true,
     getCapabilities: Effect.fn("AcpAdapter.getCapabilities")(function* () {
       return yield* readCapabilities;
@@ -4216,6 +4221,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           return {
             cwd: sessionCwd,
             runtimePolicy: input.runtimePolicy,
+            ...(input.agentProfileInstructions === undefined
+              ? {}
+              : { agentProfileInstructions: input.agentProfileInstructions }),
             ...(input.runtimePolicy.workspace === undefined
               ? {}
               : { extraRoots: input.runtimePolicy.workspace.extraRoots }),

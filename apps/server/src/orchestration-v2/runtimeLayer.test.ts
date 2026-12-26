@@ -1,5 +1,11 @@
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
+import { AgentTeamId, TeamAgentId, type AgentProfile } from "@t3tools/contracts/agentProfile";
+import * as AgentRegistry from "../agentTeams/AgentRegistry.ts";
+import {
+  makeCapturingCodexAdapter,
+  type CapturedTurn,
+} from "../../testkit/CapturingCodexAdapter.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
@@ -238,6 +244,7 @@ const orchestrationAdapter = {
   driver,
   getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+  agentProfileInstructionChannel: "application",
   openSession: () => Effect.die("sessions are not used by lifecycle tests"),
 } as ProviderAdapter.ProviderAdapter["Service"];
 const providerInstance = {
@@ -5371,6 +5378,162 @@ it.layer(layerSharedApplicationDataPlaneTest)("workflow agent steps", (it) => {
         ),
       );
     }),
+  );
+});
+
+it.layer(
+  AgentRegistry.layer.pipe(
+    Layer.provideMerge(layerSharedApplicationDataPlaneTest),
+    Layer.provideMerge(NodeServices.layer),
+  ),
+)("agent profile delivery", (it) => {
+  it.effect(
+    "pins agent instructions on a conversation and applies the latest revision after clear or provider change",
+    () =>
+      Effect.gen(function* () {
+        const projects = yield* ProjectService.ProjectService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const registry = yield* AgentRegistry.AgentRegistry;
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped();
+        const projectId = ProjectId.make("agent-profile-delivery");
+        const threadId = ThreadId.make("agent-profile-delivery");
+        const teamId = AgentTeamId.make("agent-profile-delivery");
+        const agentId = TeamAgentId.make("agent-profile-delivery");
+        const profile: AgentProfile = {
+          instructions: "Follow the initial review criteria.",
+          instructionRequirement: "application",
+          modelSelection,
+          humanChannel: "manager",
+          outputMode: "structured",
+          nativeTools: [],
+          teamMcpServers: [],
+        };
+        const captured = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const adapter = makeCapturingCodexAdapter(captured, {
+          modelSelection,
+          response: "Reviewed.",
+        });
+        const claudeSelection = { instanceId: claudeInstanceId, model: "sonnet-test" };
+        const claudeAdapter = makeCapturingCodexAdapter(captured, {
+          modelSelection: claudeSelection,
+          response: "Reviewed.",
+          providerIdentity: { instanceId: claudeInstanceId, driver: claudeDriver },
+        });
+        const openSession = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi.spyOn(orchestrationAdapter, "openSession").mockImplementation(adapter.openSession),
+          ),
+          (spy) =>
+            Effect.sync(() => {
+              spy.mockRestore();
+            }),
+        );
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi
+              .spyOn(claudeProviderInstance.orchestrationAdapter, "openSession")
+              .mockImplementation(claudeAdapter.openSession),
+          ),
+          (spy) =>
+            Effect.sync(() => {
+              spy.mockRestore();
+            }),
+        );
+        yield* projects.create({
+          commandId: CommandId.make(`${threadId}:project`),
+          projectId,
+          title: "Agent profile delivery",
+          workspaceRoot,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId,
+          title: "Agent profile delivery",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        yield* registry.createTeam({ id: teamId, projectId, name: "Review" });
+        yield* registry.createAgent(
+          {
+            id: agentId,
+            teamId,
+            name: "Reviewer",
+            managerId: null,
+            profile: { ...profile, instructionRequirement: "system" },
+          },
+          "owner",
+        );
+        yield* registry.adoptThread(agentId, threadId);
+
+        const driveEffects = yield* Effect.forever(
+          Effect.raceAll(EffectOutbox.EFFECT_LANES.map(worker.awaitWork)).pipe(
+            Effect.andThen(worker.drain()),
+          ),
+        ).pipe(Effect.forkScoped);
+        const send = (text: string, selection = modelSelection, freshContext = false) =>
+          Effect.gen(function* () {
+            const messageId = MessageId.make(`${threadId}:${text}`);
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(messageId),
+              threadId,
+              messageId,
+              text,
+              attachments: [],
+              modelSelection: selection,
+              ...(freshContext ? { freshContext } : {}),
+              dispatchMode: { type: "start_immediately" },
+            });
+            const { runs } = yield* orchestrator.getThreadProjection(threadId);
+            const runId = runs.find((run) => run.userMessageId === messageId)?.id;
+            assert.isDefined(runId);
+            const result = yield* Effect.raceFirst(
+              threadManagement.waitForThread({ projectId, threadId, runId, timeoutMs: 2_000 }),
+              Fiber.join(driveEffects),
+            );
+            return result.run?.status;
+          });
+        assert.equal(yield* send("Rejected instruction level"), "failed");
+        assert.equal(openSession.mock.calls.length, 0);
+        yield* registry.reviseProfile({ agentId, expectedRevision: 1, profile }, "owner");
+        assert.equal(yield* send("Initial turn"), "completed");
+        const revised = { ...profile, instructions: "Use the revised review criteria." };
+        yield* registry.reviseProfile({ agentId, expectedRevision: 2, profile: revised }, "owner");
+        assert.equal(yield* send("Follow-up turn"), "completed");
+        assert.equal(yield* send("Turn after clear", modelSelection, true), "completed");
+        const next = { ...revised, instructions: "Review for regression risk." };
+        yield* registry.reviseProfile({ agentId, expectedRevision: 3, profile: next }, "owner");
+        assert.equal(yield* send("Change provider", claudeSelection), "completed");
+        assert.equal(yield* send("Return to Codex"), "completed");
+
+        const turns = yield* Ref.get(captured);
+        assert.deepEqual(
+          turns.map((turn) => turn.agentProfileInstructions?.text),
+          [
+            profile.instructions,
+            profile.instructions,
+            revised.instructions,
+            next.instructions,
+            revised.instructions,
+          ],
+        );
+        assert.equal(turns[0]?.providerThreadId, turns[1]?.providerThreadId);
+        assert.notEqual(turns[1]?.providerThreadId, turns[2]?.providerThreadId);
+        assert.notEqual(turns[2]?.providerThreadId, turns[3]?.providerThreadId);
+        assert.equal(turns[2]?.providerThreadId, turns[4]?.providerThreadId);
+      }).pipe(TestClock.withLive),
   );
 });
 

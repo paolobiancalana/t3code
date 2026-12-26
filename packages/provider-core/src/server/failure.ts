@@ -54,6 +54,15 @@ const REQUEST_TOO_LARGE_REASON = /\b(?:Request Entity|Payload|Content) Too Large
 const REQUEST_TOO_LARGE_MESSAGE =
   "This thread's request is too large for the provider (HTTP 413), so retrying fails the same way. Start a fresh session with /clear, or continue in a new thread.";
 
+export const AGENT_PROFILE_INSTRUCTION_FAILURE_CODE = "agent_profile_instruction_unsupported";
+const profileInstructionFailureMessages = {
+  unsupported: "This provider does not support persistent agent profile instructions.",
+  system_unavailable: "This provider can apply the agent profile only as application context.",
+  size_limit: "The agent profile instructions exceed this provider's size limit.",
+  negotiation_missing:
+    "Antigravity does not advertise system prompt append for this agent profile.",
+};
+
 const PROVIDER_FAILURE_CATEGORIES: Partial<
   Record<string, { readonly summary: string; readonly guidance: string }>
 > = {
@@ -266,6 +275,23 @@ function curatedCauseMessages(cause: unknown): {
             category: categoryMessage(),
           };
         }
+        case "ProviderAdapterProfileInstructionError": {
+          const profileReason = (cause as Record<string, unknown>).reason;
+          if (
+            typeof profileReason === "string" &&
+            Object.hasOwn(profileInstructionFailureMessages, profileReason)
+          ) {
+            return {
+              known:
+                profileInstructionFailureMessages[
+                  profileReason as keyof typeof profileInstructionFailureMessages
+                ],
+              category: categoryMessage(),
+              code: AGENT_PROFILE_INSTRUCTION_FAILURE_CODE,
+            };
+          }
+          break;
+        }
         case "ContextHandoffDeliveryUncertainError":
           return {
             known:
@@ -312,6 +338,11 @@ function processExitStatus(exited: object): string {
  */
 export function knownProviderFailureMessage(cause: unknown): string | undefined {
   return curatedCauseMessages(cause).known;
+}
+
+export function providerProfileInstructionFailure(cause: unknown): string | undefined {
+  const failure = curatedCauseMessages(cause);
+  return failure.code === AGENT_PROFILE_INSTRUCTION_FAILURE_CODE ? failure.known : undefined;
 }
 
 function stringField(value: unknown, key: "message" | "code" | "details"): string | undefined {
