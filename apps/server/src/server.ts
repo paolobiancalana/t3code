@@ -809,6 +809,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   HostTimeZone.layer,
   layerThreadSettlementWorker,
   layerIdleCompactionWorker,
+  RuntimeLayer.layerAgentAssignmentWorkspaceRelease,
   StorageCleanup.layer.pipe(
     Layer.provide(
       Layer.mergeAll(

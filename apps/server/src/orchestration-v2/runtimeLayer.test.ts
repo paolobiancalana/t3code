@@ -4,7 +4,9 @@ import { AgentAssignmentId, AgentTaskId } from "@t3tools/contracts/agentAssignme
 import { AgentTeamId, TeamAgentId, type AgentProfile } from "@t3tools/contracts/agentProfile";
 import { GitCommandError } from "@t3tools/contracts/git";
 import * as AgentAssignments from "../agentTeams/AgentAssignments.ts";
+import * as AgentAssignmentWorkspaceRelease from "../agentTeams/AgentAssignmentWorkspaceRelease.ts";
 import * as AgentRegistry from "../agentTeams/AgentRegistry.ts";
+import * as PendingSettleScripts from "./PendingSettleScripts.ts";
 import {
   makeCapturingCodexAdapter,
   type CapturedTurn,
@@ -5384,11 +5386,21 @@ it.layer(layerSharedApplicationDataPlaneTest)("workflow agent steps", (it) => {
   );
 });
 
+const layerAgentRuntimeTest = Layer.merge(
+  layerTerminalManagerTest,
+  PendingSettleScripts.layer,
+).pipe(
+  Layer.provideMerge(layerSharedApplicationDataPlaneTest),
+  Layer.provideMerge(layerPlatformTest),
+  Layer.provideMerge(layerServerConfig),
+);
+
 it.layer(
-  Layer.merge(AgentRegistry.layer, AgentAssignments.layer).pipe(
-    Layer.provideMerge(layerSharedApplicationDataPlaneTest),
-    Layer.provideMerge(layerPlatformTest),
-  ),
+  Layer.mergeAll(
+    AgentRegistry.layer,
+    AgentAssignments.layer,
+    RuntimeLayer.layerAgentAssignmentWorkspaceRelease,
+  ).pipe(Layer.provideMerge(layerAgentRuntimeTest)),
 )("agent profile delivery", (it) => {
   it.effect(
     "pins agent instructions for conversations and applies the claimed revision on assignment launch",
@@ -5652,7 +5664,7 @@ it.layer(
         assert.equal(turns[5]?.text, "Task: Check the candidate");
       }).pipe(TestClock.withLive),
   );
-  it.effect("recovers a registered assignment worktree after a failed thread move", () =>
+  it.effect("recovers a registered assignment worktree and releases it after publication", () =>
     Effect.gen(function* () {
       const projects = yield* ProjectService.ProjectService;
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -5660,7 +5672,11 @@ it.layer(
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
       const registry = yield* AgentRegistry.AgentRegistry;
       const assignments = yield* AgentAssignments.AgentAssignments;
+      const release = yield* AgentAssignmentWorkspaceRelease.AgentAssignmentWorkspaceRelease;
+      const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
       const eventSink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
       const fs = yield* FileSystem.FileSystem;
       const git = yield* GitVcsDriver.GitVcsDriver;
       const repository = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
@@ -5859,6 +5875,70 @@ it.layer(
         ["Task: Read the checked-out file"],
       );
       assert.equal((yield* gitRun(["branch", "--show-current"])).stdout.trim(), "main");
+
+      yield* outbox.awaitSettled(`effect:checkpoint.capture:${runId}`);
+      yield* assignments.settle(id, "completed");
+      yield* fs.writeFileString(`${target}/notes.txt`, "change\n");
+      assert.deepEqual(yield* release.release(id), {
+        status: "kept",
+        reason: "A provider session still uses the checkout.",
+      });
+      const shell = yield* threads.getThreadShell(threadId);
+      assert.equal(shell?.worktreePath, target);
+      const sessions = (yield* projections.getThreadProviderContext(threadId)).providerSessions;
+      assert.lengthOf(sessions, 1);
+      yield* providerSessions.close(sessions[0]!.id);
+      assert.deepEqual(yield* release.release(id), {
+        status: "kept",
+        reason: "The checkout contains local changes or files.",
+      });
+      assert.isNull((yield* threads.getThreadShell(threadId))?.worktreePath);
+      assert.equal(yield* fs.readFileString(`${target}/notes.txt`), "change\n");
+      const checkoutGit = (args: ReadonlyArray<string>) =>
+        git.execute({ cwd: target, args, operation: "test.agentWorktreeCheckout" });
+      yield* checkoutGit(["add", "--", "notes.txt"]);
+      yield* checkoutGit([
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "Finish the assignment",
+      ]);
+      const finishedHead = (yield* git.resolveCommit({ cwd: target, revision: "HEAD" })).commitSha;
+      assert.deepEqual(yield* release.release(id), {
+        status: "kept",
+        reason: "The checkout has commits whose publication or integration could not be verified.",
+      });
+      const remote = yield* fs.makeTempDirectoryScoped();
+      yield* git.execute({
+        cwd: remote,
+        args: ["init", "--bare"],
+        operation: "test.agentWorktreeRemote",
+      });
+      yield* gitRun(["remote", "add", "origin", remote]);
+      yield* checkoutGit(["push", "origin", `HEAD:refs/heads/${plan.branch}`]);
+      const admin = (yield* checkoutGit(["rev-parse", "--absolute-git-dir"])).stdout.trim();
+      const aside = `${target}.removing-interrupted`;
+      yield* fs.writeFileString(`${admin}/t3-assignment-release`, plan.lockReason);
+      yield* gitRun(["worktree", "unlock", target]);
+      yield* fs.writeFileString(`${target}/local-during-cleanup.txt`, "outside T3");
+      yield* fs.writeFileString(`${admin}/t3-removing`, aside);
+      yield* fs.rename(target, aside);
+      assert.deepEqual(yield* release.release(id), {
+        status: "kept",
+        reason: "The checkout contains local changes or files.",
+      });
+      assert.equal(yield* fs.readFileString(`${target}/local-during-cleanup.txt`), "outside T3");
+      assert.isFalse(yield* fs.exists(aside));
+      yield* fs.remove(`${target}/local-during-cleanup.txt`);
+
+      assert.deepEqual(yield* release.release(id), { status: "removed" });
+      assert.isFalse(yield* fs.exists(target));
+      assert.deepEqual(yield* release.release(id), { status: "removed" });
+      assert.equal((yield* gitRun(["rev-parse", plan.branch])).stdout.trim(), finishedHead);
+      assert.deepEqual((yield* assignments.getWorkspaceRelease(id))?.result, { status: "removed" });
     }).pipe(TestClock.withLive),
   );
 });

@@ -1273,6 +1273,61 @@ it.effect("ProviderSessionManagerV2 closes every live session for a provider ins
   }),
 );
 
+it.effect("a shared workspace stays occupied until the provider scope closes", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const scopeCloseReached = yield* Deferred.make<void>();
+    const scopeCloseGate = yield* Deferred.make<void>();
+    yield* Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const secondCwd = yield* fileSystem.makeTempDirectoryScoped();
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const threadId = ThreadId.make("thread-workspace-closing");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      yield* manager
+        .open({ threadId, providerSessionId, modelSelection, runtimePolicy })
+        .pipe(Effect.scoped);
+      yield* manager
+        .open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy: { ...runtimePolicy, cwd: secondCwd },
+        })
+        .pipe(Effect.scoped);
+      const occupies = (cwd: string) => Effect.succeed(cwd === secondCwd);
+      assert.isTrue(yield* manager.workspaceInUse(occupies));
+      const closing = yield* manager.close(providerSessionId).pipe(Effect.forkScoped);
+      yield* Deferred.await(scopeCloseReached);
+      yield* Effect.gen(function* () {
+        assert.isFalse(yield* manager.isLive(providerSessionId));
+        assert.isTrue(yield* manager.workspaceInUse(occupies));
+      }).pipe(Effect.ensuring(Deferred.succeed(scopeCloseGate, undefined)));
+      yield* Fiber.join(closing);
+      assert.isFalse(yield* manager.workspaceInUse(occupies));
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          capabilities: CodexCapabilities,
+          hangSessionScopeClose: true,
+          scopeCloseReached,
+          scopeCloseGate,
+        }),
+      ),
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
 it.effect("an update waits for a busy shared runtime to close before replacing its tools", () =>
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);

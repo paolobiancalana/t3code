@@ -39,6 +39,7 @@ const rejections = {
   assignment_unavailable: "The assignment is missing or already settled.",
   resource_conflict: "The assignment cannot be linked to these resources.",
   workspace_changed: "The thread is no longer in the workspace reserved for this assignment.",
+  workspace_in_use: "The assignment workspace is still in use.",
   result_unavailable: "A completed assignment must have a run and any required worktree.",
 } as const;
 
@@ -69,6 +70,20 @@ export type WorkspacePlan = typeof WorkspacePlan.Type;
 const WorkspacePlanJson = Schema.fromJsonString(WorkspacePlan);
 const encodeWorkspacePlan = Schema.encodeEffect(WorkspacePlanJson);
 const equivalentWorkspacePlans = Schema.toEquivalence(WorkspacePlan);
+export const WorkspaceReleaseResult = Schema.Union([
+  Schema.Struct({ status: Schema.Literal("removed") }),
+  Schema.Struct({ status: Schema.Literal("kept"), reason: TrimmedNonEmptyString }),
+]);
+export type WorkspaceReleaseResult = typeof WorkspaceReleaseResult.Type;
+const WorkspaceReleaseJson = Schema.fromJsonString(WorkspaceReleaseResult);
+const encodeWorkspaceRelease = Schema.encodeEffect(WorkspaceReleaseJson);
+interface WorkspaceRelease {
+  readonly threadId: ThreadId;
+  readonly projectId: ProjectId;
+  readonly repository: string;
+  readonly workspace: WorkspacePlan;
+  readonly result: WorkspaceReleaseResult | null;
+}
 interface AgentAssignmentLaunch {
   readonly assignment: AgentAssignment;
   readonly projectId: ProjectId;
@@ -103,6 +118,16 @@ export class AgentAssignments extends Context.Service<
       id: AgentAssignmentId,
       runId: RunId,
     ) => Effect.Effect<AgentAssignment, AssignmentError>;
+    readonly getWorkspaceRelease: (
+      id: AgentAssignmentId,
+    ) => Effect.Effect<WorkspaceRelease | null, AssignmentError>;
+    readonly assertWorkspaceDetachable: (
+      id: AgentAssignmentId,
+    ) => Effect.Effect<void, AssignmentError>;
+    readonly recordWorkspaceRelease: (
+      id: AgentAssignmentId,
+      result: WorkspaceReleaseResult,
+    ) => Effect.Effect<WorkspaceReleaseResult, AssignmentError>;
     readonly settle: (
       id: AgentAssignmentId,
       outcome: AgentAssignmentOutcome,
@@ -149,6 +174,25 @@ const make = Effect.gen(function* () {
     execute: (id) => sql`
       SELECT workspace_plan_json AS plan FROM agent_assignments
       WHERE id = ${id} AND workspace_plan_json IS NOT NULL
+    `,
+  });
+  const findWorkspaceRelease = SqlSchema.findOneOption({
+    Request: AgentAssignmentId,
+    Result: Schema.Struct({
+      projectId: ProjectId,
+      threadId: ThreadId,
+      repository: TrimmedNonEmptyString,
+      workspace: WorkspacePlanJson,
+      result: Schema.NullOr(WorkspaceReleaseJson),
+    }),
+    execute: (id) => sql`
+      SELECT team.project_id AS "projectId", assignment.thread_id AS "threadId",
+        assignment.write_repository AS repository, assignment.workspace_plan_json AS workspace,
+        assignment.workspace_release_json AS result
+      FROM agent_assignments AS assignment
+      JOIN agent_teams AS team ON team.id = assignment.team_id
+      WHERE assignment.id = ${id} AND assignment.workspace_plan_json IS NOT NULL
+        AND assignment.settled_at IS NOT NULL
     `,
   });
   const findEligibleThread = SqlSchema.findOneOption({
@@ -426,6 +470,57 @@ const make = Effect.gen(function* () {
     Effect.mapError(assignmentError),
   );
 
+  const getWorkspaceRelease = Effect.fn("AgentAssignments.getWorkspaceRelease")(
+    function* (id: AgentAssignmentId) {
+      const assignment = yield* requireAssignment(id);
+      if (assignment.settledAt === null) {
+        return yield* new AgentAssignmentRejected({ reason: "workspace_in_use" });
+      }
+      return Option.getOrNull(yield* findWorkspaceRelease(id));
+    },
+    NodeSqliteClient.readOnly,
+    Effect.mapError(assignmentError),
+  );
+
+  const assertWorkspaceDetachable = Effect.fn("AgentAssignments.assertWorkspaceDetachable")(
+    function* (id: AgentAssignmentId) {
+      const release = yield* getWorkspaceRelease(id);
+      if (release === null || release.result?.status === "removed") {
+        return yield* new AgentAssignmentRejected({ reason: "assignment_unavailable" });
+      }
+      const blocked = yield* sql`
+        SELECT 1 WHERE EXISTS (
+          SELECT 1 FROM agent_assignments
+          WHERE thread_id = ${release.threadId} AND settled_at IS NULL
+        ) OR EXISTS (
+          SELECT 1 FROM pending_settle_scripts WHERE thread_id = ${release.threadId}
+        )
+      `;
+      if (blocked.length > 0) {
+        return yield* new AgentAssignmentRejected({ reason: "workspace_in_use" });
+      }
+    },
+    NodeSqliteClient.readOnly,
+    Effect.mapError(assignmentError),
+  );
+
+  const recordWorkspaceRelease = Effect.fn("AgentAssignments.recordWorkspaceRelease")(
+    function* (id: AgentAssignmentId, result: WorkspaceReleaseResult) {
+      const release = yield* getWorkspaceRelease(id);
+      if (release === null) {
+        return yield* new AgentAssignmentRejected({ reason: "resource_conflict" });
+      }
+      if (release.result?.status === "removed") return release.result;
+      const encoded = yield* encodeWorkspaceRelease(result);
+      yield* sql`
+        UPDATE agent_assignments SET workspace_release_json = ${encoded} WHERE id = ${id}
+      `;
+      return result;
+    },
+    sql.withTransaction,
+    Effect.mapError(assignmentError),
+  );
+
   const settle = Effect.fn("AgentAssignments.settle")(
     function* (id: AgentAssignmentId, outcome: AgentAssignmentOutcome) {
       const assignment = yield* requireAssignment(id);
@@ -474,6 +569,9 @@ const make = Effect.gen(function* () {
     getWorkspacePreparation,
     reserveWorkspace,
     linkRun,
+    getWorkspaceRelease,
+    assertWorkspaceDetachable,
+    recordWorkspaceRelease,
     settle,
   });
 });

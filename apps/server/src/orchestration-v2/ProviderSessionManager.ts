@@ -321,6 +321,10 @@ export interface ProviderSessionManagerV2Shape {
     ProviderSessionManagerV2Error
   >;
   readonly isLive: (providerSessionId: ProviderSessionId) => Effect.Effect<boolean>;
+  /** Includes sessions whose scopes are still closing. */
+  readonly workspaceInUse: <E, R>(
+    occupies: (cwd: string) => Effect.Effect<boolean, E, R>,
+  ) => Effect.Effect<boolean, E, R>;
   readonly close: (
     providerSessionId: ProviderSessionId,
   ) => Effect.Effect<void, ProviderSessionManagerV2Error>;
@@ -399,6 +403,8 @@ export class ProviderSessionManagerV2 extends Context.Service<
 
 interface LiveSessionEntry {
   readonly openedCwd: string | null;
+  /** Shared runtimes can retain the cwd of a native thread after its app thread detaches. */
+  readonly workspaceCwds: Set<string>;
   readonly agentProfileInstructionChannel: ProviderAdapter.ProviderAdapter["Service"]["agentProfileInstructionChannel"];
   readonly agentProfileInstructionByteLimit: number | undefined;
   readonly sessionProfileInstructions:
@@ -753,6 +759,7 @@ export const layerWithOptions = (
           }),
       );
       const sessions = yield* Ref.make(new Map<string, LiveSessionEntry>());
+      const closingWorkspaces = new Map<Scope.Closeable, ReadonlySet<string>>();
       // Retry per released entry; reusing ids must not lose cleanup for earlier threads.
       const releaseRecordRetries = yield* FiberSet.make();
       const releaseCleanups = yield* FiberSet.make();
@@ -2012,6 +2019,8 @@ export const layerWithOptions = (
                   return ["kept", kept] as const;
                 }
                 const updated = new Map(current);
+                if (existing.workspaceCwds.size > 0)
+                  closingWorkspaces.set(existing.scope, existing.workspaceCwds);
                 updated.delete(key);
                 return ["removed", updated] as const;
               }),
@@ -2036,6 +2045,7 @@ export const layerWithOptions = (
         annotations: { readonly providerSessionId?: ProviderSessionId; readonly reason: string },
       ) {
         const closeFiber = yield* Scope.close(scope, Exit.void).pipe(
+          Effect.tap(() => Effect.sync(() => closingWorkspaces.delete(scope))),
           Effect.exit,
           Effect.forkDetach({ startImmediately: true }),
         );
@@ -4227,6 +4237,7 @@ export const layerWithOptions = (
                 yield* touchActivity(input.providerSessionId);
                 const live = (yield* Ref.get(sessions)).get(key);
                 if (live?.runtime === existing.runtime) {
+                  if (cwd !== null) live.workspaceCwds.add(cwd);
                   yield* holdOpen(live);
                   return existing.exposedRuntime;
                 }
@@ -4320,7 +4331,10 @@ export const layerWithOptions = (
                   Effect.provideService(Scope.Scope, sessionScope),
                   // Bound scope close after cleanup; a wedged finalizer must not hold the open lock or interrupter.
                   Effect.onError(() =>
-                    dropReservation.pipe(
+                    Effect.sync(() => {
+                      if (cwd !== null) closingWorkspaces.set(sessionScope, new Set([cwd]));
+                    }).pipe(
+                      Effect.andThen(dropReservation),
                       Effect.andThen(
                         prepared.issued
                           ? clearMcpSession(input.threadId, mcpCredentialId)
@@ -4363,6 +4377,7 @@ export const layerWithOptions = (
                   .supportsMultipleProviderThreadsPerSession;
               const entry: LiveSessionEntry = {
                 openedCwd: cwd,
+                workspaceCwds: new Set(cwd === null ? [] : [cwd]),
                 agentProfileInstructionChannel: adapter.agentProfileInstructionChannel,
                 agentProfileInstructionByteLimit: adapter.agentProfileInstructionByteLimit,
                 sessionProfileInstructions,
@@ -4458,6 +4473,16 @@ export const layerWithOptions = (
           Ref.get(sessions).pipe(
             Effect.map((current) => current.has(sessionKey(providerSessionId))),
           ),
+        workspaceInUse: Effect.fn("ProviderSessionManager.workspaceInUse")(function* <E, R>(
+          occupies: (cwd: string) => Effect.Effect<boolean, E, R>,
+        ): Effect.fn.Return<boolean, E, R> {
+          const live = yield* Ref.get(sessions);
+          const directories = new Set([
+            ...Array.from(live.values()).flatMap((entry) => [...entry.workspaceCwds]),
+            ...Array.from(closingWorkspaces.values()).flatMap((cwd) => [...cwd]),
+          ]);
+          return Option.isSome(yield* Effect.findFirst(directories, occupies));
+        }),
         get: Effect.fn("ProviderSessionManager.get")(
           function* (providerSessionId, options) {
             const entry = (yield* Ref.get(sessions)).get(sessionKey(providerSessionId));

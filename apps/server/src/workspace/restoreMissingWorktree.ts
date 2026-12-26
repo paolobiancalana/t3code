@@ -627,8 +627,18 @@ export const makePrepareTerminalLaunch = Effect.fn(
     ) {
       return { input, recover: TerminalCwdRecovery.defaultValue() };
     }
-    const recover = (error: TerminalCwdNotFoundError) =>
-      worktreeRestore.restoreLeased(thread).pipe(
+    const recover = Effect.fn("restoreMissingWorktree.recoverTerminalCwd")(function* (
+      error: TerminalCwdNotFoundError,
+    ) {
+      const current = yield* getThreadShell(thread.id).pipe(Effect.orElseSucceed(() => null));
+      if (
+        current === null ||
+        current.projectId !== thread.projectId ||
+        current.worktreePath !== thread.worktreePath ||
+        current.branch !== thread.branch
+      )
+        return yield* error;
+      yield* worktreeRestore.restoreLeased(current).pipe(
         Effect.catch((cause) =>
           Effect.logWarning("failed to recreate missing worktree", {
             threadId: thread.id,
@@ -637,6 +647,7 @@ export const makePrepareTerminalLaunch = Effect.fn(
           }).pipe(Effect.andThen(Effect.fail(error))),
         ),
       );
+    });
     // The lease must cover the worktree root, even when the terminal opens in a subdirectory.
     return { input: { ...input, worktreePath }, recover };
   });

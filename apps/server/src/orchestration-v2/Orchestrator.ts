@@ -536,10 +536,13 @@ type DispatchCommand =
   | RunInterruptCommand;
 
 const assignmentWorkspaceCommandPrefix = "agent-assignment-workspace:";
-const assignmentForWorkspaceCommand = (command: DispatchCommand) =>
-  command.type === "thread.workspace.move" &&
-  command.commandId.startsWith(assignmentWorkspaceCommandPrefix)
-    ? AgentAssignmentId.make(command.commandId.slice(assignmentWorkspaceCommandPrefix.length))
+const assignmentReleaseCommandPrefix = "agent-assignment-release:";
+const assignmentForWorkspaceCommand = (
+  command: DispatchCommand,
+  prefix = assignmentWorkspaceCommandPrefix,
+) =>
+  command.type === "thread.workspace.move" && command.commandId.startsWith(prefix)
+    ? AgentAssignmentId.make(command.commandId.slice(prefix.length))
     : undefined;
 
 export interface OrchestratorV2DispatchResult {
@@ -592,6 +595,9 @@ export interface OrchestratorV2Shape {
   readonly launchAgentAssignment: (
     id: AgentAssignmentId,
   ) => Effect.Effect<RunId, OrchestratorV2Error>;
+  readonly detachReleasedAgentWorkspace: (
+    id: AgentAssignmentId,
+  ) => Effect.Effect<CommandId | null, OrchestratorV2Error>;
   readonly autoArmLimitRecovery: (input: {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
@@ -6088,6 +6094,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         workspaceBranch = prepared.workspacePlan.branch;
       }
+      const releaseId = assignmentForWorkspaceCommand(command, assignmentReleaseCommandPrefix);
+      if (releaseId !== undefined) {
+        yield* agentAssignments
+          .assertWorkspaceDetachable(releaseId)
+          .pipe(mapDispatchError(command));
+        const release = yield* agentAssignments
+          .getWorkspaceRelease(releaseId)
+          .pipe(mapDispatchError(command));
+        if (
+          release === null ||
+          release.threadId !== thread.id ||
+          release.projectId !== command.projectId ||
+          command.worktreePath !== null ||
+          release.workspace.worktreePath !== command.expectedWorktreePath
+        ) {
+          return yield* reject("The released assignment workspace changed.");
+        }
+      }
       if (thread.lineage.sideChat && command.projectId !== thread.projectId) {
         return yield* reject("Side chats cannot change projects.");
       }
@@ -6220,6 +6244,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         session.status !== "stopped" &&
         session.status !== "error",
     );
+    if (
+      command.type === "thread.workspace.move" &&
+      assignmentForWorkspaceCommand(command, assignmentReleaseCommandPrefix) !== undefined &&
+      (((yield* projectionStore.getThreadShell(thread.id).pipe(mapDispatchError(command)))
+        ?.pendingBackgroundTasks?.length ?? 0) > 0 ||
+        Option.isSome(
+          yield* Effect.findFirst(liveSessions, ({ id }) => providerSessions.isLive(id)),
+        ))
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "The agent thread still has a provider session or background task.",
+      });
+    }
     if (
       command.type !== "thread.archive" &&
       command.type !== "thread.settle" &&
@@ -20312,7 +20351,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (command.type === "message.dispatch" &&
               (command.steerFollowUpOfRunId !== undefined ||
                 assignmentIdForMessage(command.messageId) !== undefined)) ||
-            assignmentForWorkspaceCommand(command) !== undefined
+            assignmentForWorkspaceCommand(command) !== undefined ||
+            assignmentForWorkspaceCommand(command, assignmentReleaseCommandPrefix) !== undefined
           ) {
             return yield* cause;
           }
@@ -20410,9 +20450,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.type === "message.dispatch"
         ? assignmentIdForMessage(command.messageId)
         : assignmentForWorkspaceCommand(command);
+    const releaseId = assignmentForWorkspaceCommand(command, assignmentReleaseCommandPrefix);
     const persistCommandState =
       assignmentId === undefined
-        ? undefined
+        ? releaseId === undefined
+          ? undefined
+          : agentAssignments.assertWorkspaceDetachable(releaseId)
         : Effect.gen(function* () {
             const { assignment } = yield* agentAssignments.getLaunch(assignmentId);
             if (
@@ -20686,6 +20729,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (
       command.commandId.startsWith(AGENT_ASSIGNMENT_MESSAGE_PREFIX) ||
       command.commandId.startsWith(assignmentWorkspaceCommandPrefix) ||
+      command.commandId.startsWith(assignmentReleaseCommandPrefix) ||
       (command.type === "message.dispatch" &&
         command.messageId.startsWith(AGENT_ASSIGNMENT_MESSAGE_PREFIX)) ||
       (command.type === "thread.metadata.update" &&
@@ -20838,6 +20882,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     },
     (effect, id) => assignmentLaunches.withLock(id, effect),
+  );
+
+  const detachReleasedAgentWorkspace = Effect.fn("Orchestrator.detachReleasedAgentWorkspace")(
+    function* (id: AgentAssignmentId) {
+      const commandId = CommandId.make(`${assignmentReleaseCommandPrefix}${id}`);
+      const dispatchError = (cause: unknown) =>
+        new OrchestratorDispatchError({ commandId, commandType: "thread.workspace.move", cause });
+      const release = yield* agentAssignments
+        .getWorkspaceRelease(id)
+        .pipe(Effect.mapError(dispatchError));
+      if (release === null || release.result?.status === "removed") return null;
+      const { threadId, projectId, workspace } = release;
+      yield* threadDispatch.withLock(
+        threadId,
+        Effect.gen(function* () {
+          const thread = yield* findThread(threadId).pipe(Effect.mapError(dispatchError));
+          if (thread?.worktreePath !== workspace.worktreePath) return;
+          yield* dispatchWithReceiptEffect({
+            type: "thread.workspace.move",
+            commandId,
+            threadId,
+            projectId,
+            worktreePath: null,
+            expectedProjectId: projectId,
+            expectedWorktreePath: workspace.worktreePath,
+          });
+        }),
+      );
+      return commandId;
+    },
   );
 
   const interruptRunFollowingRestart: OrchestratorV2Shape["interruptRunFollowingRestart"] =
@@ -21704,6 +21778,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }),
     dispatch: dispatchWithReceipt,
     launchAgentAssignment,
+    detachReleasedAgentWorkspace,
     autoArmLimitRecovery: Effect.fn("OrchestratorV2.autoArmLimitRecovery")(function (input) {
       return threadDispatch.withLock(
         input.threadId,
