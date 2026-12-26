@@ -321,6 +321,10 @@ it.effect(
         const linked = yield* assignments.linkResource(winner.id, { worktreePath });
         assert.deepEqual(yield* assignments.linkResource(winner.id, { worktreePath }), linked);
         assert.deepEqual(
+          yield* Effect.flip(assignments.getLaunch(winner.id)),
+          reject("workspace_changed"),
+        );
+        assert.deepEqual(
           yield* Effect.flip(
             assignments.linkResource(winner.id, { worktreePath: "/assigned/another" }),
           ),

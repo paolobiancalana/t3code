@@ -16,6 +16,16 @@ export type AgentTaskId = typeof AgentTaskId.Type;
 export const AgentAssignmentId = TrimmedNonEmptyString.pipe(Schema.brand("AgentAssignmentId"));
 export type AgentAssignmentId = typeof AgentAssignmentId.Type;
 
+export const AGENT_ASSIGNMENT_MESSAGE_PREFIX = "message:agent-assignment:";
+
+export function assignmentIdForMessage(messageId: MessageId): AgentAssignmentId | undefined {
+  if (!messageId.startsWith(AGENT_ASSIGNMENT_MESSAGE_PREFIX)) return undefined;
+  const remainder = messageId.slice(AGENT_ASSIGNMENT_MESSAGE_PREFIX.length);
+  return remainder.trim() === remainder && remainder !== ""
+    ? AgentAssignmentId.make(remainder)
+    : undefined;
+}
+
 export const CreateAgentTask = Schema.Struct({
   id: AgentTaskId,
   teamId: AgentTeamId,

@@ -1,4 +1,10 @@
+import {
+  AGENT_ASSIGNMENT_MESSAGE_PREFIX,
+  assignmentIdForMessage,
+  type AgentAssignmentId,
+} from "@t3tools/contracts/agentAssignment";
 import { graphemeSegmenter } from "@t3tools/shared/graphemes";
+import * as AgentAssignments from "../agentTeams/AgentAssignments.ts";
 import * as AgentRegistry from "../agentTeams/AgentRegistry.ts";
 
 import {
@@ -575,6 +581,9 @@ export interface OrchestratorV2Shape {
   readonly dispatch: (
     command: DispatchCommand,
   ) => Effect.Effect<OrchestratorV2DispatchResult, OrchestratorV2Error>;
+  readonly launchAgentAssignment: (
+    id: AgentAssignmentId,
+  ) => Effect.Effect<RunId, OrchestratorV2Error>;
   readonly autoArmLimitRecovery: (input: {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
@@ -2117,6 +2126,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimePolicy = yield* RuntimePolicyV2;
   const agentRegistry = yield* AgentRegistry.AgentRegistry;
+  const agentAssignments = yield* AgentAssignments.AgentAssignments;
   // Dispatch records the checkpoint root. ProviderTurnStartService discovers the live folders after commit.
   const resolveCheckpointCwd = (thread: OrchestrationV2AppThread, modelSelection: ModelSelection) =>
     runtimePolicy
@@ -8949,11 +8959,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   ) {
     yield* ensureWithinTurnInputLimit(command, command.text);
-    const keepRunIds = [
+    const continuationSourceIds = [
       command.manualContinuationOfRunId,
       command.restartContinuationOfRunId,
       command.usageLimitContinuationOfRunId,
       command.steerFollowUpOfRunId,
+    ];
+    const keepRunIds = [
+      ...continuationSourceIds,
       command.delegatedCompletion?.parentRunId,
       ...(command.dispatchMode.type === "steer_active" ||
       command.dispatchMode.type === "restart_active"
@@ -8972,6 +8985,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         : undefined,
     );
+    if (
+      projection.runs.some(
+        (run) =>
+          continuationSourceIds.includes(run.id) &&
+          run.userMessageId.startsWith(AGENT_ASSIGNMENT_MESSAGE_PREFIX),
+      )
+    ) {
+      return yield* new OrchestratorCommandRejectedError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "An agent assignment must be resumed through its own lifecycle.",
+      });
+    }
     // An answer declined as a steer comes back as a follow-up of its stored message.
     const askedOn =
       options?.askingProviderThreadId ??
@@ -20346,6 +20372,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } satisfies OrchestratorV2DispatchResult;
     }
     const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);
+    const assignmentId =
+      command.type === "message.dispatch" ? assignmentIdForMessage(command.messageId) : undefined;
+    const persistCommandState =
+      assignmentId === undefined
+        ? undefined
+        : Effect.gen(function* () {
+            const { assignment } = yield* agentAssignments.getLaunch(assignmentId);
+            const runEvent = plan.events
+              .filter((event) => event.type === "run.created")
+              .find(({ payload }) => payload.userMessageId === assignment.messageId);
+            if (runEvent === undefined || runEvent.threadId !== assignment.threadId) {
+              return yield* new AgentAssignments.AgentAssignmentRejected({
+                reason: "resource_conflict",
+              });
+            }
+            yield* agentAssignments.linkResource(assignmentId, { runId: runEvent.payload.id });
+          });
     const committed = yield* eventSink
       .commitCommand({
         commandId: command.commandId,
@@ -20366,6 +20409,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 }).pipe(mapDispatchError(command)),
               ],
         effects: plan.effects,
+        ...(persistCommandState === undefined ? {} : { persistCommandState }),
         ...(plan.cancelUnsettledEffects === undefined
           ? {}
           : { cancelUnsettledEffects: plan.cancelUnsettledEffects }),
@@ -20598,6 +20642,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   // dispatchCommandWithReceipt owns the dispatch span; this wrapper selects the thread locks.
   const dispatchWithReceipt = Effect.fnUntraced(function* (command: DispatchCommand) {
+    if (
+      command.commandId.startsWith(AGENT_ASSIGNMENT_MESSAGE_PREFIX) ||
+      (command.type === "message.dispatch" &&
+        command.messageId.startsWith(AGENT_ASSIGNMENT_MESSAGE_PREFIX)) ||
+      (command.type === "thread.metadata.update" &&
+        command.continuation?.messageId.startsWith(AGENT_ASSIGNMENT_MESSAGE_PREFIX)) ||
+      (command.type === "thread.create" &&
+        command.initialMessage?.messageId.startsWith(AGENT_ASSIGNMENT_MESSAGE_PREFIX))
+    ) {
+      return yield* new OrchestratorCommandRejectedError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Only an agent assignment can use this identifier.",
+      });
+    }
     // The latest stable run is the one with a checkpoint. Wait for a just-completed run's capture,
     // outside the locks its commit takes, so a fork right after a turn starts from that turn.
     if (
@@ -20667,6 +20726,58 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return yield* command.type === "runtime-request.respond"
       ? withSubagentParentLock(command.threadId, dispatch)
       : dispatch;
+  });
+
+  const launchAgentAssignment = Effect.fn("Orchestrator.launchAgentAssignment")(function* (
+    id: AgentAssignmentId,
+  ) {
+    const commandId = CommandId.make(`${AGENT_ASSIGNMENT_MESSAGE_PREFIX}${id}`);
+    const dispatchError = (cause: unknown) =>
+      new OrchestratorDispatchError({ commandId, commandType: "message.dispatch", cause });
+    const initial = yield* agentAssignments.getAssignment(id).pipe(Effect.mapError(dispatchError));
+    if (Option.isNone(initial)) return yield* dispatchError("The agent assignment does not exist.");
+    const { threadId } = initial.value;
+
+    return yield* messageIntake.withLock(
+      threadId,
+      threadDispatch.withLock(
+        threadId,
+        Effect.gen(function* () {
+          const current = yield* agentAssignments
+            .getAssignment(id)
+            .pipe(Effect.mapError(dispatchError));
+          if (Option.isSome(current) && current.value.runId !== null) return current.value.runId;
+          const { assignment, instruction } = yield* agentAssignments
+            .getLaunch(id)
+            .pipe(Effect.mapError(dispatchError));
+          const revision = yield* agentRegistry
+            .getRevision({ agentId: assignment.agentId, revision: assignment.profileRevision })
+            .pipe(Effect.mapError(dispatchError));
+          if (Option.isNone(revision))
+            return yield* dispatchError("The assigned profile is unavailable.");
+          yield* dispatchWithReceiptEffect({
+            type: "message.dispatch",
+            commandId,
+            threadId,
+            messageId: assignment.messageId,
+            text: `Task: ${instruction}`,
+            attachments: [],
+            modelSelection: revision.value.profile.modelSelection,
+            freshContext: true,
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "agent",
+            creationSource: "server",
+          });
+          const launched = yield* agentAssignments
+            .getAssignment(id)
+            .pipe(Effect.mapError(dispatchError));
+          const runId = Option.getOrUndefined(launched)?.runId;
+          if (runId == null)
+            return yield* dispatchError("The assigned run could not be recovered.");
+          return runId;
+        }),
+      ),
+    );
   });
 
   const interruptRunFollowingRestart: OrchestratorV2Shape["interruptRunFollowingRestart"] =
@@ -21532,6 +21643,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return effectOutbox.awaitSettled(`effect:restart-continuation:${run.id}`).pipe(Effect.ignore);
     }),
     dispatch: dispatchWithReceipt,
+    launchAgentAssignment,
     autoArmLimitRecovery: Effect.fn("OrchestratorV2.autoArmLimitRecovery")(function (input) {
       return threadDispatch.withLock(
         input.threadId,
@@ -21890,6 +22002,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 export const layer: Layer.Layer<
   OrchestratorV2,
   never,
+  | AgentAssignments.AgentAssignments
   | AgentRegistry.AgentRegistry
   | BackgroundCompactions
   | CheckpointServiceV2

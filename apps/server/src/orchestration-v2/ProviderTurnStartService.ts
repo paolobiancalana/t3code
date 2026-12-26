@@ -1,3 +1,4 @@
+import { assignmentIdForMessage } from "@t3tools/contracts/agentAssignment";
 import {
   CommandId,
   RunId,
@@ -106,6 +107,7 @@ import { canSuggestPrompt } from "@t3tools/provider-core/server/promptSuggestion
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { joinWaitingSteers, restartSteerPrompt } from "./restartSteerPrompt.ts";
+import * as AgentAssignments from "../agentTeams/AgentAssignments.ts";
 import * as AgentRegistry from "../agentTeams/AgentRegistry.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -470,6 +472,7 @@ export class ProviderTurnStartServiceV2 extends Context.Service<
 export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
   never,
+  | AgentAssignments.AgentAssignments
   | AgentRegistry.AgentRegistry
   | BackgroundCompactionService.BackgroundCompactions
   | DelegateLaunches.DelegateLaunches
@@ -496,6 +499,7 @@ export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
   Effect.gen(function* () {
     const agentRegistry = yield* AgentRegistry.AgentRegistry;
+    const agentAssignments = yield* AgentAssignments.AgentAssignments;
     const launches = yield* DelegateLaunches.DelegateLaunches;
     const eventSink = yield* EventSink.EventSinkV2;
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
@@ -1669,12 +1673,47 @@ export const layer: Layer.Layer<
       }
       const resolvedRuntimePolicy = resolvedPolicy.success;
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
+      const assignmentId = assignmentIdForMessage(run.userMessageId);
+      const assignmentLaunch =
+        assignmentId === undefined
+          ? undefined
+          : yield* Effect.result(agentAssignments.getLaunch(assignmentId));
+      if (assignmentLaunch?._tag === "Failure") {
+        yield* settleStartFailure({
+          signal: "agent-assignment-unavailable",
+          title: "Could not start the agent assignment",
+          error: assignmentLaunch.failure,
+          message: assignmentLaunch.failure.message,
+        });
+        return;
+      }
+      const assignment = assignmentLaunch?.success.assignment;
+      if (
+        assignment !== undefined &&
+        (assignment.threadId !== threadId ||
+          (assignment.runId !== null && assignment.runId !== run.id))
+      ) {
+        yield* settleStartFailure({
+          signal: "agent-assignment-unavailable",
+          title: "Could not start the agent assignment",
+          error: new Error("The assignment belongs to a different run."),
+        });
+        return;
+      }
       const agentProfileResult = yield* Effect.result(
         agentRegistry.resolveProviderThreadProfile({
           threadId,
           providerThreadId: providerThread.id,
           hasNativeConversation:
             providerThread.nativeThreadRef !== null || providerThread.forkedFrom !== null,
+          ...(assignment === undefined
+            ? {}
+            : {
+                claimedRevision: {
+                  agentId: assignment.agentId,
+                  revision: assignment.profileRevision,
+                },
+              }),
         }),
       );
       if (agentProfileResult._tag === "Failure") {

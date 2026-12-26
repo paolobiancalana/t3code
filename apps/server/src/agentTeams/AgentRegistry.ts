@@ -75,6 +75,7 @@ interface ProviderThreadProfileInput {
   readonly threadId: ThreadId;
   readonly providerThreadId: ProviderThreadId;
   readonly hasNativeConversation: boolean;
+  readonly claimedRevision?: typeof RevisionKey.Type;
 }
 interface ResolvedProviderThreadProfile {
   readonly revision: AgentProfileRevision;
@@ -166,7 +167,11 @@ const make = Effect.gen(function* () {
     `,
   });
   const findProviderThreadProfile = SqlSchema.findOneOption({
-    Request: Schema.Struct({ threadId: ThreadId, providerThreadId: ProviderThreadId }),
+    Request: Schema.Struct({
+      threadId: ThreadId,
+      providerThreadId: ProviderThreadId,
+      claimedRevision: Schema.NullOr(PositiveInt),
+    }),
     Result: Schema.Struct({
       agentId: Schema.NullOr(TeamAgentId),
       pinnedAgentId: Schema.NullOr(TeamAgentId),
@@ -175,7 +180,7 @@ const make = Effect.gen(function* () {
       createdAt: Schema.NullOr(IsoDateTime),
       createdBy: Schema.NullOr(TrimmedNonEmptyString),
     }),
-    execute: ({ threadId, providerThreadId }) => sql`
+    execute: ({ threadId, providerThreadId, claimedRevision }) => sql`
       SELECT agent.id AS "agentId", pinned.agent_id AS "pinnedAgentId", saved.revision,
         saved.profile_json AS "profile", saved.created_at AS "createdAt", saved.created_by AS "createdBy"
       FROM (SELECT ${threadId} AS thread_id) AS target
@@ -185,7 +190,7 @@ const make = Effect.gen(function* () {
       LEFT JOIN projection_projects AS project ON project.project_id = team.project_id AND project.deleted_at IS NULL
       LEFT JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = agent.thread_id
       LEFT JOIN agent_profile_revisions AS saved
-        ON saved.agent_id = agent.id AND saved.revision = COALESCE(pinned.revision, agent.current_revision)
+        ON saved.agent_id = agent.id AND saved.revision = COALESCE(pinned.revision, ${claimedRevision}, agent.current_revision)
         AND project.project_id = thread.project_id
         AND thread.archived_at IS NULL AND thread.deleted_at IS NULL AND agent.retired_at IS NULL
       WHERE agent.id IS NOT NULL OR pinned.agent_id IS NOT NULL
@@ -364,8 +369,13 @@ const make = Effect.gen(function* () {
       const row = yield* findProviderThreadProfile({
         threadId: input.threadId,
         providerThreadId: input.providerThreadId,
+        claimedRevision: input.claimedRevision?.revision ?? null,
       });
-      if (Option.isNone(row)) return Option.none();
+      if (Option.isNone(row)) {
+        return input.claimedRevision === undefined
+          ? Option.none()
+          : yield* new AgentRegistryRejected({ reason: "profile_unavailable" });
+      }
       const saved = row.value;
       if (
         saved.pinnedAgentId === null
@@ -379,7 +389,10 @@ const make = Effect.gen(function* () {
         saved.revision === null ||
         saved.profile === null ||
         saved.createdAt === null ||
-        saved.createdBy === null
+        saved.createdBy === null ||
+        (input.claimedRevision !== undefined &&
+          (saved.agentId !== input.claimedRevision.agentId ||
+            saved.revision !== input.claimedRevision.revision))
       ) {
         return yield* new AgentRegistryRejected({ reason: "profile_unavailable" });
       }

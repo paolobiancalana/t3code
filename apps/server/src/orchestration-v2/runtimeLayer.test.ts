@@ -1,6 +1,8 @@
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
+import { AgentAssignmentId, AgentTaskId } from "@t3tools/contracts/agentAssignment";
 import { AgentTeamId, TeamAgentId, type AgentProfile } from "@t3tools/contracts/agentProfile";
+import * as AgentAssignments from "../agentTeams/AgentAssignments.ts";
 import * as AgentRegistry from "../agentTeams/AgentRegistry.ts";
 import {
   makeCapturingCodexAdapter,
@@ -5382,13 +5384,13 @@ it.layer(layerSharedApplicationDataPlaneTest)("workflow agent steps", (it) => {
 });
 
 it.layer(
-  AgentRegistry.layer.pipe(
+  Layer.merge(AgentRegistry.layer, AgentAssignments.layer).pipe(
     Layer.provideMerge(layerSharedApplicationDataPlaneTest),
     Layer.provideMerge(NodeServices.layer),
   ),
 )("agent profile delivery", (it) => {
   it.effect(
-    "pins agent instructions on a conversation and applies the latest revision after clear or provider change",
+    "pins agent instructions for conversations and applies the claimed revision on assignment launch",
     () =>
       Effect.gen(function* () {
         const projects = yield* ProjectService.ProjectService;
@@ -5396,6 +5398,7 @@ it.layer(
         const threadManagement = yield* ThreadManagementService.ThreadManagementService;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
         const registry = yield* AgentRegistry.AgentRegistry;
+        const assignments = yield* AgentAssignments.AgentAssignments;
         const fs = yield* FileSystem.FileSystem;
         const workspaceRoot = yield* fs.makeTempDirectoryScoped();
         const projectId = ProjectId.make("agent-profile-delivery");
@@ -5480,6 +5483,11 @@ it.layer(
             Effect.andThen(worker.drain()),
           ),
         ).pipe(Effect.forkScoped);
+        const waitForRun = (runId: RunId) =>
+          Effect.raceFirst(
+            threadManagement.waitForThread({ projectId, threadId, runId, timeoutMs: 2_000 }),
+            Fiber.join(driveEffects),
+          ).pipe(Effect.map((result) => result.run?.status));
         const send = (text: string, selection = modelSelection, freshContext = false) =>
           Effect.gen(function* () {
             const messageId = MessageId.make(`${threadId}:${text}`);
@@ -5499,11 +5507,7 @@ it.layer(
             const { runs } = yield* orchestrator.getThreadProjection(threadId);
             const runId = runs.find((run) => run.userMessageId === messageId)?.id;
             assert.isDefined(runId);
-            const result = yield* Effect.raceFirst(
-              threadManagement.waitForThread({ projectId, threadId, runId, timeoutMs: 2_000 }),
-              Fiber.join(driveEffects),
-            );
-            return result.run?.status;
+            return yield* waitForRun(runId);
           });
         assert.equal(yield* send("Rejected instruction level"), "failed");
         assert.equal(openSession.mock.calls.length, 0);
@@ -5517,6 +5521,115 @@ it.layer(
         yield* registry.reviseProfile({ agentId, expectedRevision: 3, profile: next }, "owner");
         assert.equal(yield* send("Change provider", claudeSelection), "completed");
         assert.equal(yield* send("Return to Codex"), "completed");
+        const task = yield* assignments.createTask({
+          id: AgentTaskId.make("review-task"),
+          teamId,
+          title: "Check the candidate",
+          writeRepository: null,
+          predecessors: [],
+        });
+        const assignment = yield* assignments.claim({
+          id: AgentAssignmentId.make("review-assignment"),
+          taskId: task.id,
+          agentId,
+          assignedBy: "owner",
+        });
+        yield* registry.reviseProfile(
+          {
+            agentId,
+            expectedRevision: 4,
+            profile: { ...next, instructions: "Review only the changed tests." },
+          },
+          "owner",
+        );
+        const rejected = yield* Effect.flip(
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("spoofed-assignment-message"),
+            threadId,
+            messageId: assignment.messageId,
+            text: "Spoofed assignment",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          }),
+        );
+        assert.instanceOf(rejected, Orchestrator.OrchestratorCommandRejectedError);
+        const [runId, retriedRunId] = yield* Effect.all(
+          [
+            orchestrator.launchAgentAssignment(assignment.id),
+            orchestrator.launchAgentAssignment(assignment.id),
+          ],
+          { concurrency: 2 },
+        );
+        assert.equal(retriedRunId, runId);
+        assert.equal(yield* waitForRun(runId), "completed");
+        assert.equal(
+          Option.getOrThrow(yield* assignments.getAssignment(assignment.id)).runId,
+          runId,
+        );
+        yield* assignments.settle(assignment.id, "completed");
+        assert.equal(yield* orchestrator.launchAgentAssignment(assignment.id), runId);
+        assert.instanceOf(
+          yield* Effect.flip(
+            orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "agent",
+              creationSource: "server",
+              commandId: CommandId.make("unmanaged-assignment-continuation"),
+              threadId,
+              messageId: MessageId.make("unmanaged-assignment-continuation"),
+              text: "Continue the assignment.",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              restartContinuationOfRunId: runId,
+            }),
+          ),
+          Orchestrator.OrchestratorCommandRejectedError,
+        );
+
+        const cancelledTask = yield* assignments.createTask({
+          id: AgentTaskId.make("cancelled-review-task"),
+          teamId,
+          title: "Check a second candidate",
+          writeRepository: null,
+          predecessors: [],
+        });
+        const cancelled = yield* assignments.claim({
+          id: AgentAssignmentId.make("cancelled-review-assignment"),
+          taskId: cancelledTask.id,
+          agentId,
+          assignedBy: "owner",
+        });
+        const eventSink = yield* EventSink.EventSinkV2;
+        const commit = eventSink.commitCommand;
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi
+              .spyOn(eventSink, "commitCommand")
+              .mockImplementation((input) =>
+                input.commandId === cancelled.messageId.toString()
+                  ? assignments
+                      .settle(cancelled.id, "cancelled")
+                      .pipe(Effect.orDie, Effect.andThen(commit(input)))
+                  : commit(input),
+              ),
+          ),
+          (spy) =>
+            Effect.sync(() => {
+              spy.mockRestore();
+            }),
+        );
+        assert.instanceOf(
+          yield* Effect.flip(orchestrator.launchAgentAssignment(cancelled.id)),
+          Orchestrator.OrchestratorDispatchError,
+        );
+        assert.isFalse(
+          (yield* orchestrator.getThreadProjection(threadId)).runs.some(
+            (run) => run.userMessageId === cancelled.messageId,
+          ),
+        );
 
         const turns = yield* Ref.get(captured);
         assert.deepEqual(
@@ -5527,12 +5640,15 @@ it.layer(
             revised.instructions,
             next.instructions,
             revised.instructions,
+            next.instructions,
           ],
         );
         assert.equal(turns[0]?.providerThreadId, turns[1]?.providerThreadId);
         assert.notEqual(turns[1]?.providerThreadId, turns[2]?.providerThreadId);
         assert.notEqual(turns[2]?.providerThreadId, turns[3]?.providerThreadId);
         assert.equal(turns[2]?.providerThreadId, turns[4]?.providerThreadId);
+        assert.notEqual(turns[4]?.providerThreadId, turns[5]?.providerThreadId);
+        assert.equal(turns[5]?.text, "Task: Check the candidate");
       }).pipe(TestClock.withLive),
   );
 });
