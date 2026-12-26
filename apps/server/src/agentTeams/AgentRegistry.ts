@@ -1,0 +1,317 @@
+import {
+  AgentProfile,
+  AgentProfileRevision,
+  AgentTeam,
+  AgentTeamId,
+  TeamAgent,
+  TeamAgentId,
+} from "@t3tools/contracts/agentProfile";
+import { PositiveInt, ThreadId, TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
+import { ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES } from "@t3tools/contracts/orchestrationV2";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlSchema from "effect/sql/SqlSchema";
+
+const rejections = {
+  project_missing: "The project is unavailable.",
+  team_missing: "The agent team does not exist.",
+  team_exists: "The agent team already exists.",
+  agent_exists: "The agent already exists.",
+  agent_unavailable: "The agent is missing or retired.",
+  invalid_manager: "The manager must be a different active agent in the same team.",
+  root_exists: "The team already has a root agent.",
+  revision_conflict: "The profile revision changed. Read the current revision and retry.",
+  thread_ineligible: "The thread must be an idle primary thread in the team's project.",
+  thread_bound: "The agent or thread already has a different association.",
+  thread_busy: "The thread has unfinished work or a pending request.",
+} as const;
+
+export class AgentRegistryRejected extends Schema.TaggedError<AgentRegistryRejected>()(
+  "AgentRegistryRejected",
+  { reason: Schema.Literals(Object.keys(rejections) as Array<keyof typeof rejections>) },
+) {
+  override get message(): string {
+    return rejections[this.reason];
+  }
+}
+
+export class AgentRegistryStorageError extends Schema.TaggedError<AgentRegistryStorageError>()(
+  "AgentRegistryStorageError",
+  { cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return "Could not read or write the agent registry.";
+  }
+}
+
+const CreateAgent = Schema.Struct({
+  id: TeamAgentId,
+  teamId: AgentTeamId,
+  name: TrimmedNonEmptyString,
+  managerId: Schema.NullOr(TeamAgentId),
+  profile: AgentProfile,
+});
+const ReviseProfile = Schema.Struct({
+  agentId: TeamAgentId,
+  expectedRevision: PositiveInt,
+  profile: AgentProfile,
+});
+const RevisionKey = Schema.Struct({ agentId: TeamAgentId, revision: PositiveInt });
+const ProfileJson = Schema.fromJsonString(AgentProfile);
+const RevisionRow = Schema.Struct({ ...AgentProfileRevision.fields, profile: ProfileJson });
+
+type RegistryError = AgentRegistryRejected | AgentRegistryStorageError;
+type ActorId = typeof TrimmedNonEmptyString.Type;
+
+export class AgentRegistry extends Context.Service<
+  AgentRegistry,
+  {
+    readonly createTeam: (input: AgentTeam) => Effect.Effect<AgentTeam, RegistryError>;
+    readonly createAgent: (
+      input: typeof CreateAgent.Type,
+      actorId: ActorId,
+    ) => Effect.Effect<TeamAgent, RegistryError>;
+    readonly getAgent: (
+      agentId: TeamAgentId,
+    ) => Effect.Effect<Option.Option<TeamAgent>, AgentRegistryStorageError>;
+    readonly getRevision: (
+      key: typeof RevisionKey.Type,
+    ) => Effect.Effect<Option.Option<AgentProfileRevision>, AgentRegistryStorageError>;
+    readonly reviseProfile: (
+      input: typeof ReviseProfile.Type,
+      actorId: ActorId,
+    ) => Effect.Effect<AgentProfileRevision, RegistryError>;
+    readonly adoptThread: (
+      agentId: TeamAgentId,
+      threadId: ThreadId,
+    ) => Effect.Effect<TeamAgent, RegistryError>;
+    readonly releaseThread: (
+      agentId: TeamAgentId,
+      expectedThreadId: ThreadId,
+    ) => Effect.Effect<TeamAgent, RegistryError>;
+  }
+>()("t3/agentTeams/AgentRegistry") {}
+
+const storageError = (cause: unknown) => new AgentRegistryStorageError({ cause });
+const isRegistryRejection = Schema.is(AgentRegistryRejected);
+const registryError = (cause: unknown) =>
+  isRegistryRejection(cause) ? cause : storageError(cause);
+
+const make = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const encodeProfile = Schema.encodeEffect(ProfileJson);
+
+  const findAgent = SqlSchema.findOneOption({
+    Request: TeamAgentId,
+    Result: TeamAgent,
+    execute: (agentId) => sql`
+      SELECT id, team_id AS "teamId", name, manager_id AS "managerId",
+        thread_id AS "threadId", current_revision AS "currentRevision", retired_at AS "retiredAt"
+      FROM team_agents WHERE id = ${agentId}
+    `,
+  });
+  const findTeam = SqlSchema.findOneOption({
+    Request: AgentTeamId,
+    Result: AgentTeam,
+    execute: (teamId) => sql`
+      SELECT team.id, team.project_id AS "projectId", team.name
+      FROM agent_teams AS team JOIN projection_projects AS project ON project.project_id = team.project_id
+      WHERE team.id = ${teamId} AND project.deleted_at IS NULL
+    `,
+  });
+  const findRevision = SqlSchema.findOneOption({
+    Request: RevisionKey,
+    Result: RevisionRow,
+    execute: ({ agentId, revision }) => sql`
+      SELECT agent_id AS "agentId", revision, profile_json AS "profile",
+        created_at AS "createdAt", created_by AS "createdBy"
+      FROM agent_profile_revisions WHERE agent_id = ${agentId} AND revision = ${revision}
+    `,
+  });
+
+  const requireActiveAgent = Effect.fn("AgentRegistry.requireActiveAgent")(function* (
+    agentId: TeamAgentId,
+  ) {
+    const agent = yield* findAgent(agentId);
+    if (Option.isNone(agent) || agent.value.retiredAt !== null) {
+      return yield* new AgentRegistryRejected({ reason: "agent_unavailable" });
+    }
+    return agent.value;
+  });
+  const requireTeam = Effect.fn("AgentRegistry.requireTeam")(function* (teamId: AgentTeamId) {
+    const team = yield* findTeam(teamId);
+    if (Option.isNone(team)) {
+      return yield* new AgentRegistryRejected({ reason: "team_missing" });
+    }
+    return team.value;
+  });
+  const insertRevision = Effect.fn("AgentRegistry.insertRevision")(function* (
+    agentId: TeamAgentId,
+    revision: number,
+    profile: AgentProfile,
+    actorId: ActorId,
+  ) {
+    const profileJson = yield* encodeProfile(profile);
+    const createdAt = DateTime.formatIso(yield* DateTime.now);
+    yield* sql`
+      INSERT INTO agent_profile_revisions (agent_id, revision, profile_json, created_at, created_by)
+      VALUES (${agentId}, ${revision}, ${profileJson}, ${createdAt}, ${actorId})
+    `;
+    return { agentId, revision, profile, createdAt, createdBy: actorId };
+  });
+  const unfinishedWork = (threadId: ThreadId) => sql`
+    SELECT 1 FROM orchestration_v2_projection_runs
+    WHERE thread_id = ${threadId}
+      AND status IN ${sql.in(ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES)}
+    UNION ALL
+    SELECT 1 FROM orchestration_v2_projection_runtime_requests
+    WHERE thread_id = ${threadId} AND status = 'pending'
+  `;
+
+  const createTeam = Effect.fn("AgentRegistry.createTeam")(
+    function* (input: AgentTeam) {
+      const projects = yield* sql`
+        SELECT 1 FROM projection_projects
+        WHERE project_id = ${input.projectId} AND deleted_at IS NULL
+      `;
+      if (projects.length === 0) {
+        return yield* new AgentRegistryRejected({ reason: "project_missing" });
+      }
+      const inserted = yield* sql`
+        INSERT INTO agent_teams (id, project_id, name) VALUES (${input.id}, ${input.projectId}, ${input.name})
+        ON CONFLICT (id) DO NOTHING RETURNING id
+      `;
+      if (inserted.length === 0) {
+        return yield* new AgentRegistryRejected({ reason: "team_exists" });
+      }
+      return input;
+    },
+    sql.withTransaction,
+    Effect.mapError(registryError),
+  );
+  const createAgent = Effect.fn("AgentRegistry.createAgent")(
+    function* (input: typeof CreateAgent.Type, actorId: ActorId) {
+      const { id, teamId, name, managerId, profile } = input;
+      yield* requireTeam(teamId);
+      if (managerId === null) {
+        const roots = yield* sql`
+          SELECT 1 FROM team_agents WHERE team_id = ${teamId} AND manager_id IS NULL
+        `;
+        if (roots.length > 0) {
+          return yield* new AgentRegistryRejected({ reason: "root_exists" });
+        }
+      } else {
+        const manager = yield* findAgent(managerId);
+        if (
+          id === managerId ||
+          Option.isNone(manager) ||
+          manager.value.teamId !== teamId ||
+          manager.value.retiredAt !== null
+        ) {
+          return yield* new AgentRegistryRejected({ reason: "invalid_manager" });
+        }
+      }
+      const inserted = yield* sql`
+        INSERT INTO team_agents (id, team_id, name, manager_id, current_revision)
+        VALUES (${id}, ${teamId}, ${name}, ${managerId}, 1)
+        ON CONFLICT (id) DO NOTHING RETURNING id
+      `;
+      if (inserted.length === 0) {
+        return yield* new AgentRegistryRejected({ reason: "agent_exists" });
+      }
+      yield* insertRevision(id, 1, profile, actorId);
+      return { id, teamId, name, managerId, threadId: null, currentRevision: 1, retiredAt: null };
+    },
+    sql.withTransaction,
+    Effect.mapError(registryError),
+  );
+  const reviseProfile = Effect.fn("AgentRegistry.reviseProfile")(
+    function* (
+      { agentId, expectedRevision, profile }: typeof ReviseProfile.Type,
+      actorId: ActorId,
+    ) {
+      yield* requireActiveAgent(agentId);
+      const revision = expectedRevision + 1;
+      const updated = yield* sql`
+        UPDATE team_agents SET current_revision = ${revision}
+        WHERE id = ${agentId} AND current_revision = ${expectedRevision}
+        RETURNING id
+      `;
+      if (updated.length === 0) {
+        return yield* new AgentRegistryRejected({ reason: "revision_conflict" });
+      }
+      return yield* insertRevision(agentId, revision, profile, actorId);
+    },
+    sql.withTransaction,
+    Effect.mapError(registryError),
+  );
+  const adoptThread = Effect.fn("AgentRegistry.adoptThread")(
+    function* (agentId: TeamAgentId, threadId: ThreadId) {
+      const agent = yield* requireActiveAgent(agentId);
+      if (agent.threadId === threadId) return agent;
+      if (agent.threadId !== null) {
+        return yield* new AgentRegistryRejected({ reason: "thread_bound" });
+      }
+      const team = yield* requireTeam(agent.teamId);
+      const eligible = yield* sql`
+        SELECT 1 FROM orchestration_v2_projection_threads AS thread
+        WHERE thread.thread_id = ${threadId}
+          AND thread.project_id = ${team.projectId}
+          AND thread.archived_at IS NULL AND thread.deleted_at IS NULL
+          AND json_extract(thread.payload_json, '$.lineage.relationshipToParent') IS NULL
+          AND json_extract(thread.payload_json, '$.delegatedFrom') IS NULL
+          AND NOT EXISTS (${unfinishedWork(threadId)})
+      `;
+      if (eligible.length === 0) {
+        return yield* new AgentRegistryRejected({ reason: "thread_ineligible" });
+      }
+      const bound = yield* sql`
+        SELECT 1 FROM team_agents WHERE thread_id = ${threadId}
+      `;
+      if (bound.length > 0) {
+        return yield* new AgentRegistryRejected({ reason: "thread_bound" });
+      }
+      yield* sql`UPDATE team_agents SET thread_id = ${threadId} WHERE id = ${agentId}`;
+      return { ...agent, threadId };
+    },
+    sql.withTransaction,
+    Effect.mapError(registryError),
+  );
+  const releaseThread = Effect.fn("AgentRegistry.releaseThread")(
+    function* (agentId: TeamAgentId, expectedThreadId: ThreadId) {
+      const agent = yield* requireActiveAgent(agentId);
+      if (agent.threadId === null) return agent;
+      if (agent.threadId !== expectedThreadId) {
+        return yield* new AgentRegistryRejected({ reason: "thread_bound" });
+      }
+      const active = yield* sql`SELECT 1 WHERE EXISTS (${unfinishedWork(expectedThreadId)})`;
+      if (active.length > 0) {
+        return yield* new AgentRegistryRejected({ reason: "thread_busy" });
+      }
+      yield* sql`UPDATE team_agents SET thread_id = NULL WHERE id = ${agentId}`;
+      return { ...agent, threadId: null };
+    },
+    sql.withTransaction,
+    Effect.mapError(registryError),
+  );
+
+  return AgentRegistry.of({
+    createTeam,
+    createAgent,
+    getAgent: Effect.fn("AgentRegistry.getAgent")(findAgent, Effect.mapError(storageError)),
+    getRevision: Effect.fn("AgentRegistry.getRevision")(
+      findRevision,
+      Effect.mapError(storageError),
+    ),
+    reviseProfile,
+    adoptThread,
+    releaseThread,
+  });
+});
+
+export const layer = Layer.effect(AgentRegistry, make);

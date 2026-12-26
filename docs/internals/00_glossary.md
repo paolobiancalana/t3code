@@ -16,6 +16,15 @@ Shared vocabulary across T3 Code. Architecture and lifecycle constraints belong 
 | Turn           | One user-to-agent cycle (a run). Provider work can end before checkpoint and diff work settles.   |
 | T3 home        | The base data directory. Runtime state normally lives under its `userdata` directory.             |
 
+## Agent teams
+
+| Term             | Meaning                                                                                        |
+| ---------------- | ---------------------------------------------------------------------------------------------- |
+| Agent team       | A group of agents in one project with a reporting hierarchy.                                   |
+| Team agent       | A stable member of an agent team. It can act through a T3 thread and across provider sessions. |
+| Agent profile    | A team agent's instructions and defaults for model, communication, and tools.                  |
+| Profile revision | A saved version of an agent profile that a provider session can refer to.                      |
+
 ## Orchestration
 
 | Term                    | Meaning                                                                                                   |
