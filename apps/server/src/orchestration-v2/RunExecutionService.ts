@@ -72,6 +72,7 @@ import {
   makeProviderFailureTurnItem,
 } from "@t3tools/provider-core/server/failure";
 import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
+import { checkOutput, MAX_RUN_OUTPUT_CHARS } from "./runOutput.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
@@ -733,6 +734,9 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly commandId: CommandId;
   readonly appThread: OrchestrationV2AppThread;
   readonly agentProfileInstructions?: ProviderAdapter.ProviderAdapterProfileInstructions;
+  readonly providerOutputSchema?: NonNullable<
+    ProviderAdapter.ProviderAdapterTurnInput["outputSchema"]
+  >;
   readonly providerSessionId: ProviderSessionId;
   readonly session: ProviderAdapter.ProviderAdapterSessionRuntime;
   readonly run: OrchestrationV2Run;
@@ -908,6 +912,7 @@ export const layer: Layer.Layer<
         readonly restoredHandoffs?: ReadonlyArray<OrchestrationV2ContextHandoff>;
         readonly terminal: ProviderTerminalEvent;
         readonly completedAt?: DateTime.Utc;
+        readonly outputValue?: Schema.Json;
         readonly failureItemPersisted: boolean;
         readonly refreshAfterTurn: Effect.Effect<void>;
         readonly writeIfRunCurrent?: {
@@ -1204,6 +1209,26 @@ export const layer: Layer.Layer<
                   },
                 ]
               : []),
+            ...(input.outputValue === undefined
+              ? []
+              : [
+                  {
+                    id: yield* allocateEventId(),
+                    type: "run.output-submitted" as const,
+                    threadId: input.run.threadId,
+                    runId: input.run.id,
+                    nodeId: input.rootNode.id,
+                    providerInstanceId: input.run.providerInstanceId,
+                    occurredAt: completedAt,
+                    payload: {
+                      runId: input.run.id,
+                      output: {
+                        value: input.outputValue,
+                        submittedAt: DateTime.formatIso(completedAt),
+                      },
+                    },
+                  },
+                ]),
             {
               id: runEventId,
               type: "run.updated",
@@ -1546,7 +1571,7 @@ export const layer: Layer.Layer<
           const providerThread = yield* Ref.get(latestProviderThread);
           const openSubagents = yield* Ref.get(openRunOwnedSubagents);
           const writeTerminal = Effect.fnUntraced(
-            function* (settledTerminal: ProviderTerminalEvent) {
+            function* (settledTerminal: ProviderTerminalEvent, outputValue?: Schema.Json) {
               const completingHandoff =
                 terminal.status === "interrupted" && settledTerminal.status === "completed";
               const handoffTool =
@@ -1573,7 +1598,7 @@ export const layer: Layer.Layer<
                       writeIfRunCurrent: {
                         activeAttemptId: input.attempt.id,
                         expectedStatus: "running" as const,
-                        unlessInterruptRequested: completingHandoff,
+                        unlessInterruptRequested: completingHandoff || outputValue !== undefined,
                       },
                     }),
                 ...(input.hasUnpairedRunInterruptRequest === undefined
@@ -1590,6 +1615,7 @@ export const layer: Layer.Layer<
                 ...(abandonedProviderTurn === undefined ? {} : { abandonedProviderTurn }),
                 ...(restoredHandoffs === undefined ? {} : { restoredHandoffs }),
                 terminal: settledTerminal,
+                ...(outputValue === undefined ? {} : { outputValue }),
                 failureItemPersisted: settledTerminal.status === "failed",
                 refreshAfterTurn,
               });
@@ -1606,9 +1632,19 @@ export const layer: Layer.Layer<
           // as interrupted. The completed write refuses in the same transaction
           // as a stored Stop request, so a racing Stop stays authoritative.
           const handedOff = terminal.status === "interrupted" && (yield* workspaceHandedOff);
-          if (!handedOff || !(yield* writeTerminal({ ...terminal, status: "completed" }))) {
-            yield* writeTerminal(terminal);
-          }
+          const nativeText =
+            terminal.status === "completed" ? terminal.structuredOutputText : undefined;
+          const nativeOutput =
+            input.providerOutputSchema !== undefined &&
+            nativeText !== undefined &&
+            nativeText.length <= MAX_RUN_OUTPUT_CHARS
+              ? yield* checkOutput(input.providerOutputSchema, nativeText)
+              : undefined;
+          const completed =
+            nativeOutput?._tag === "Success"
+              ? yield* writeTerminal(terminal, nativeOutput.success)
+              : handedOff && (yield* writeTerminal({ ...terminal, status: "completed" }));
+          if (!completed) yield* writeTerminal(terminal);
           if (isRunOwnedSubagentTerminalStatus(terminal.status) && !childTurnsContinue(terminal)) {
             yield* Ref.set(openRunOwnedSubagents, emptyOpenRunOwnedSubagentProjection());
             idleFlushClosed = true;
@@ -2830,6 +2866,9 @@ export const layer: Layer.Layer<
           ...(input.agentProfileInstructions === undefined
             ? {}
             : { agentProfileInstructions: input.agentProfileInstructions }),
+          ...(input.providerOutputSchema === undefined
+            ? {}
+            : { outputSchema: input.providerOutputSchema }),
           ...(appContext.length === 0 ? {} : { appContext }),
           ...(input.readLatestProviderTurnOrdinal === undefined
             ? {}

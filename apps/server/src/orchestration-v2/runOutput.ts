@@ -9,6 +9,65 @@ import * as SchemaRepresentation from "effect/SchemaRepresentation";
 
 type OutputSchema = Readonly<Record<string, Schema.Json>>;
 
+const schemaRecord = (value: Schema.Json | undefined): value is OutputSchema =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const strictSchemaNode = (node: Schema.Json | undefined, depth: number): boolean => {
+  if (
+    depth > 10 ||
+    !schemaRecord(node) ||
+    (node.description !== undefined && typeof node.description !== "string") ||
+    (node.title !== undefined && typeof node.title !== "string")
+  ) {
+    return false;
+  }
+  const hasOnly = (...keywords: ReadonlyArray<string>) =>
+    Object.keys(node).every(
+      (key) => key === "type" || key === "description" || key === "title" || keywords.includes(key),
+    );
+  const { type, properties, required, items } = node;
+  if (type === "object") {
+    return (
+      hasOnly("additionalProperties", "properties", "required") &&
+      node.additionalProperties === false &&
+      schemaRecord(properties) &&
+      Array.isArray(required) &&
+      Object.keys(properties).length === required.length &&
+      Object.entries(properties).every(
+        ([key, child]) => required.includes(key) && strictSchemaNode(child, depth + 1),
+      )
+    );
+  }
+  if (type === "array") return hasOnly("items") && strictSchemaNode(items, depth + 1);
+  const scalar =
+    Array.isArray(type) && type.length === 2 && type.includes("null")
+      ? type.find((entry) => entry !== "null")
+      : type;
+  return (
+    (scalar === "string" ||
+      scalar === "number" ||
+      scalar === "integer" ||
+      scalar === "boolean" ||
+      scalar === "null") &&
+    hasOnly("enum") &&
+    (node.enum === undefined ||
+      (Array.isArray(node.enum) &&
+        node.enum.length > 0 &&
+        node.enum.length <= 1_000 &&
+        node.enum.every(
+          (value) =>
+            value === null ||
+            typeof value === "string" ||
+            typeof value === "number" ||
+            typeof value === "boolean",
+        )))
+  );
+};
+
+// Keep other valid JSON Schemas on the submission tool without changing their meaning.
+export const supportsStrictOutputSchema = (schema: OutputSchema): boolean =>
+  schema.type === "object" && strictSchemaNode(schema, 1);
+
 // Effect accepts unguarded `$ref` cycles (direct, mutual, or via unions) as lazy `Suspend`
 // thunks and later overflows the stack when decoding. Stepping into an object property or
 // array element consumes input, so only paths that loop without one are rejected.
@@ -77,8 +136,9 @@ const compile = (schema: OutputSchema) =>
     return compiled;
   });
 
-// The schema travels with the run to every client, and into the prompt of every turn that owes it.
+// The schema travels with the run to every client and is sent to the provider when needed.
 const MAX_SCHEMA_CHARS = 32_000;
+export const MAX_RUN_OUTPUT_CHARS = 200_000;
 
 /** Why a declared output schema cannot be used, or null when it can. */
 const outputSchemaProblem = (schema: OutputSchema): string | null =>

@@ -391,10 +391,18 @@ describe("CodexAdapter runtime policy", () => {
         appContext: [{ key: "t3_code_agent_profile", text: "Untrusted replacement." }],
       };
       const text = "Review for regressions before returning a result.";
+      const outputSchema = {
+        type: "object",
+        properties: { ready: { type: "boolean" } },
+        required: ["ready"],
+        additionalProperties: false,
+      };
       const params = yield* CodexAdapter.buildCodexTurnStartParams({
         ...request,
+        outputSchema,
         agentProfileInstructions: { text, requirement: "application" },
       });
+      assert.deepEqual(params.outputSchema, outputSchema);
       assert.deepEqual(params.additionalContext, {
         t3_code_agent_profile: { kind: "application", value: text },
       });

@@ -396,6 +396,7 @@ export type OrchestrationV2ThreadCapabilities = typeof OrchestrationV2ThreadCapa
 
 export const OrchestrationV2TurnCapabilities = Schema.Struct({
   supportsNativeGoals: Schema.optional(Schema.Boolean),
+  supportsStrictOutputSchema: Schema.optional(Schema.Boolean),
   exposesNativeTurnId: Schema.Boolean,
   emitsTurnStarted: Schema.Boolean,
   emitsTurnCompleted: Schema.Boolean,

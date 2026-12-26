@@ -1042,10 +1042,12 @@ const layerBase: Layer.Layer<
             const rows = yield* sql<{
               readonly status: string;
               readonly active_attempt_id: string | null;
+              readonly has_output: number;
             }>`
             SELECT
               status,
-              json_extract(payload_json, '$.activeAttemptId') AS active_attempt_id
+              json_extract(payload_json, '$.activeAttemptId') AS active_attempt_id,
+              json_type(payload_json, '$.output') IS NOT NULL AS has_output
             FROM orchestration_v2_projection_runs
             WHERE run_id = ${input.runId}
               AND thread_id = ${input.threadId}
@@ -1081,12 +1083,15 @@ const layerBase: Layer.Layer<
               }
             }
 
+            // A tool call may have already submitted output while the provider was finishing.
             const events =
               input.expectedStatus === "starting"
                 ? yield* Effect.forEach(input.events, (event) =>
                     keepStoredBackgroundTasks(event, input.loadedFromBackgroundTasks),
                   )
-                : input.events;
+                : current.has_output === 1
+                  ? input.events.filter((event) => event.type !== "run.output-submitted")
+                  : input.events;
             const normalized = yield* normalizeEvents(
               input.guardPendingRequestCancellations === true
                 ? yield* guardRequestCancellations(events)

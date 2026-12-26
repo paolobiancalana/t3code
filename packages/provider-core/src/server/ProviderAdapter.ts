@@ -293,6 +293,7 @@ export const ProviderAdapterEvent = Schema.Union([
     runOrdinal: PositiveInt,
     status: Schema.Literals(["completed", "interrupted", "cancelled"]),
     failure: Schema.Null,
+    structuredOutputText: Schema.optional(Schema.String),
     reason: Schema.optional(Schema.String),
     /** An answer-only interrupt leaves background agents reporting to this run. */
     childTurnsContinue: Schema.optional(Schema.Literal(true)),
@@ -721,6 +722,7 @@ export interface ProviderAdapterTurnInput {
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapterRuntimePolicy;
   readonly agentProfileInstructions?: ProviderAdapterProfileInstructions;
+  readonly outputSchema?: Readonly<Record<string, Schema.Json>>;
   readonly appContext?: ReadonlyArray<{
     readonly key: string;
     readonly text: string;

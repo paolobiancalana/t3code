@@ -26,6 +26,7 @@ export interface CapturedTurn {
   readonly threadId: ThreadId;
   readonly providerThreadId: ProviderThreadId;
   readonly text: string;
+  readonly outputSchema?: NonNullable<ProviderAdapter.ProviderAdapterTurnInput["outputSchema"]>;
   readonly agentProfileInstructions?: ProviderAdapter.ProviderAdapterProfileInstructions;
 }
 
@@ -42,19 +43,28 @@ export const makeCapturingCodexAdapter = (
   capturedTurns: Ref.Ref<ReadonlyArray<CapturedTurn>>,
   options: {
     readonly response: string;
+    readonly structuredOutputText?: Effect.Effect<string>;
     readonly modelSelection: ModelSelection;
     readonly providerIdentity?: typeof defaultIdentity;
     /** Holds each turn open until this completes, so a test can act mid-turn. */
     readonly holdTurn?: Effect.Effect<void>;
   },
-) =>
-  ({
-    ...(options.providerIdentity ?? defaultIdentity),
-    getCapabilities: () => Effect.succeed(CodexAdapterSupport.CodexProviderCapabilities),
+) => {
+  const identity = options.providerIdentity ?? defaultIdentity;
+  const capabilities = {
+    ...CodexAdapterSupport.CodexProviderCapabilities,
+    turns: {
+      ...CodexAdapterSupport.CodexProviderCapabilities.turns,
+      supportsStrictOutputSchema: identity.driver === "codex",
+    },
+  };
+  return {
+    ...identity,
+    getCapabilities: () => Effect.succeed(capabilities),
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
     openSession: (sessionInput) =>
       Effect.gen(function* () {
-        const { driver, instanceId } = options.providerIdentity ?? defaultIdentity;
+        const { driver, instanceId } = identity;
         const unimplemented = (detail: string) =>
           Effect.fail(new ProviderAdapter.ProviderAdapterProtocolError({ driver, detail }));
         const events = yield* PubSub.unbounded<ProviderAdapter.ProviderAdapterEvent>();
@@ -73,7 +83,7 @@ export const makeCapturingCodexAdapter = (
           status: "ready",
           cwd: sessionInput.runtimePolicy.cwd ?? process.cwd(),
           model: options.modelSelection.model,
-          capabilities: CodexAdapterSupport.CodexProviderCapabilities,
+          capabilities,
           createdAt: now,
           updatedAt: now,
           lastError: null,
@@ -108,6 +118,10 @@ export const makeCapturingCodexAdapter = (
             const providerTurnId = ProviderTurnId.make(
               `provider-turn:${turnInput.threadId}:${turnInput.runOrdinal}`,
             );
+            const structuredOutputText =
+              turnInput.outputSchema !== undefined && options.structuredOutputText !== undefined
+                ? yield* options.structuredOutputText
+                : undefined;
             yield* PubSub.publishAll(events, [
               providerTurnUpdate(turnInput, "completed", eventTime, eventTime),
               {
@@ -146,6 +160,7 @@ export const makeCapturingCodexAdapter = (
                 runOrdinal: turnInput.runOrdinal,
                 status: "completed",
                 failure: null,
+                ...(structuredOutputText === undefined ? {} : { structuredOutputText }),
                 threadDisposition: "reusable",
               },
             ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>);
@@ -191,6 +206,9 @@ export const makeCapturingCodexAdapter = (
                   threadId: turnInput.threadId,
                   providerThreadId: turnInput.providerThread.id,
                   text: turnInput.message.text,
+                  ...(turnInput.outputSchema === undefined
+                    ? {}
+                    : { outputSchema: turnInput.outputSchema }),
                   ...(turnInput.agentProfileInstructions === undefined
                     ? {}
                     : { agentProfileInstructions: turnInput.agentProfileInstructions }),
@@ -241,4 +259,5 @@ export const makeCapturingCodexAdapter = (
           forkThread: () => unimplemented("forkThread unused in this test"),
         };
       }),
-  }) satisfies ProviderAdapter.ProviderAdapter["Service"];
+  } satisfies ProviderAdapter.ProviderAdapter["Service"];
+};

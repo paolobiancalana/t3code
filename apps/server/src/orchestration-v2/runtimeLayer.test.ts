@@ -5441,9 +5441,11 @@ it.layer(
           readonly started: Deferred.Deferred<void>;
           readonly release: Deferred.Deferred<void>;
         } | null>(null);
+        const nativeOutput = yield* Ref.make("");
         const adapter = makeCapturingCodexAdapter(captured, {
           modelSelection,
           response: "Reviewed.",
+          structuredOutputText: Ref.get(nativeOutput),
           holdTurn: Ref.get(outputGate).pipe(
             Effect.flatMap((gate) =>
               gate === null
@@ -5872,6 +5874,78 @@ it.layer(
         assert.deepEqual(
           Option.getOrThrow(yield* assignments.getAssignment(lateAttempt.id)),
           recovered,
+        );
+
+        const nativeSchema = {
+          type: "object",
+          properties: { ready: { type: "boolean" } },
+          required: ["ready"],
+          additionalProperties: false,
+        } as const;
+        const nativeTask = yield* assignments.createTask({
+          ...request,
+          id: AgentTaskId.make("native-output-review"),
+          delivery: { ...delivery, resultSchema: nativeSchema },
+        });
+        const invalid = yield* assignments.claim({
+          ...claim,
+          taskId: nativeTask.id,
+          id: AgentAssignmentId.make("native-output-invalid"),
+        });
+        yield* Ref.set(nativeOutput, '{"ready":"yes"}');
+        const invalidRun = yield* orchestrator.launchAgentAssignment(invalid.id);
+        assert.equal(yield* waitForRun(invalidRun), "completed");
+        assert.isNull(Option.getOrThrow(yield* assignments.getAssignment(invalid.id)).settledAt);
+        yield* assignments.settle(invalid.id, "failed");
+
+        const accepted = yield* assignments.claim({
+          ...claim,
+          taskId: nativeTask.id,
+          id: AgentAssignmentId.make("native-output-accepted"),
+        });
+        yield* Ref.set(nativeOutput, '{"ready":true}');
+        const acceptedRun = yield* orchestrator.launchAgentAssignment(accepted.id);
+        assert.equal(yield* waitForRun(acceptedRun), "completed");
+        const nativeTurn = (yield* Ref.get(captured)).at(-1);
+        assert.deepEqual(nativeTurn?.outputSchema, nativeSchema);
+        assert.notInclude(nativeTurn?.text ?? "", "t3_submit_output");
+        assert.deepEqual(
+          (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.id === acceptedRun,
+          )?.output?.value,
+          { ready: true },
+        );
+        assert.deepEqual(
+          Option.getOrThrow(yield* assignments.getAssignment(accepted.id)).result?.value,
+          { ready: true },
+        );
+
+        const priorOutputTask = yield* assignments.createTask({
+          ...request,
+          id: AgentTaskId.make("native-output-with-submission"),
+          delivery: { ...delivery, resultSchema: nativeSchema },
+        });
+        const priorOutput = yield* assignments.claim({
+          ...claim,
+          taskId: priorOutputTask.id,
+          id: AgentAssignmentId.make("native-output-with-submission"),
+        });
+        const nativeStarted = yield* Deferred.make<void>();
+        const releaseNative = yield* Deferred.make<void>();
+        yield* Ref.set(outputGate, { started: nativeStarted, release: releaseNative });
+        const priorOutputRun = yield* orchestrator.launchAgentAssignment(priorOutput.id);
+        yield* Effect.gen(function* () {
+          yield* Deferred.await(nativeStarted).pipe(Effect.timeout("2 seconds"));
+          yield* threadManagement.submitRunOutput({
+            threadId,
+            commandId: CommandId.make("earlier-submitted-output"),
+            json: '{"ready":false}',
+          });
+        }).pipe(Effect.ensuring(Deferred.succeed(releaseNative, undefined)));
+        assert.equal(yield* waitForRun(priorOutputRun), "completed");
+        assert.deepEqual(
+          Option.getOrThrow(yield* assignments.getAssignment(priorOutput.id)).result?.value,
+          { ready: false },
         );
       }).pipe(TestClock.withLive),
   );

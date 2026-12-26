@@ -1035,6 +1035,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
   function* (input: {
     readonly nativeThreadId: string;
     readonly codexInput: ReadonlyArray<CodexSchema.V2UserInput>;
+    readonly outputSchema?: ProviderAdapter.ProviderAdapterTurnInput["outputSchema"];
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
     readonly modelSelection: ModelSelection;
     readonly models?: ReadonlyArray<ServerProviderModel>;
@@ -1115,6 +1116,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
     return yield* decodeCodexTurnStartParams({
       threadId: input.nativeThreadId,
       input: input.codexInput,
+      ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
       ...(additionalContext ? { additionalContext } : {}),
       cwd: input.runtimePolicy.cwd,
       model: input.modelSelection.model,
@@ -1617,6 +1619,7 @@ interface ActiveCodexTurnContext extends CodexSteerState {
   recoveredProviderRetries?: number;
   /** The latest non-async reply to show text or complete; earlier unfinished ones are dropped. */
   latestAgentMessageId?: string;
+  structuredOutput?: { readonly text: string; readonly explicit: boolean };
   latestProviderFailure?: {
     readonly needsQuotaCheck?: boolean;
     readonly nativeMessage: string;
@@ -7494,6 +7497,19 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               context.latestAgentMessageId = payload.item.id;
             const finalAnswer = payload.item.phase == null || payload.item.phase === "final_answer";
             if (finalAnswer) context.finalAnswerItemIds.add(payload.item.id);
+            if (
+              context.subagent === null &&
+              context.input.outputSchema !== undefined &&
+              finalAnswer &&
+              payload.item.delivery !== "async" &&
+              payload.item.text.trim().length > 0 &&
+              (payload.item.phase === "final_answer" || context.structuredOutput?.explicit !== true)
+            ) {
+              context.structuredOutput = {
+                text: payload.item.text,
+                explicit: payload.item.phase === "final_answer",
+              };
+            }
             const subagent = context.subagent;
             const reportResult =
               subagent !== null &&
@@ -8206,6 +8222,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               runOrdinal: input.context.input.runOrdinal,
               status: terminalStatus,
               failure: null,
+              ...(terminalStatus === "completed" &&
+              input.context.hookStopReason === undefined &&
+              input.context.structuredOutput !== undefined
+                ? { structuredOutputText: input.context.structuredOutput.text }
+                : {}),
               ...(input.promptDropped === true ? { promptDropped: true } : {}),
               ...(input.context.hookStopReason !== undefined
                 ? { reason: input.context.hookStopReason }
@@ -9583,6 +9604,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               models,
               nativeThreadId: threadId,
               codexInput,
+              outputSchema: turnInput.outputSchema,
               runtimePolicy: turnInput.runtimePolicy,
               modelSelection: turnInput.modelSelection,
               hasT3Mcp: mcpSession !== undefined,

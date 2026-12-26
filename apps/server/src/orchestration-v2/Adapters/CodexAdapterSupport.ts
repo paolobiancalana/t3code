@@ -64,6 +64,7 @@ export const CodexProviderCapabilities = {
     activeSteeringDuringCompaction: true,
     supportsSteeringByInterruptRestart: true,
     supportsQueuedMessages: true,
+    supportsStrictOutputSchema: true,
     terminalStatusQuality: "strong",
   },
   streaming: {

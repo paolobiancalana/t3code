@@ -102,7 +102,7 @@ import {
   scheduledResponseContext,
   withInlineContext,
 } from "./ContextHandoffDelivery.ts";
-import { isProviderCommand, outputInstructions } from "./runOutput.ts";
+import { isProviderCommand, outputInstructions, supportsStrictOutputSchema } from "./runOutput.ts";
 import { canSuggestPrompt } from "@t3tools/provider-core/server/promptSuggestion";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -2172,11 +2172,23 @@ export const layer: Layer.Layer<
         manualResume,
         session,
       }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));
-      // Part of the user text, so every way a turn starts carries it, after the user's own words.
+      const assignmentDelivery = assignmentLaunch?.success.delivery != null;
+      const requestedOutput =
+        goalCommand || isProviderCommand(providerMessage) ? undefined : run.outputSchema;
+      const providerOutputSchema =
+        assignmentDelivery &&
+        !(manualResume && unsentResumeMessage === undefined) &&
+        session.providerSession.capabilities.turns.supportsStrictOutputSchema === true &&
+        requestedOutput !== undefined &&
+        supportsStrictOutputSchema(requestedOutput)
+          ? requestedOutput
+          : undefined;
       const userText =
-        run.outputSchema === undefined || goalCommand || isProviderCommand(providerMessage)
+        requestedOutput === undefined
           ? promptText
-          : `${promptText}\n\n${outputInstructions(run.outputSchema, assignmentLaunch?.success.delivery != null)}`;
+          : providerOutputSchema === undefined
+            ? `${promptText}\n\n${outputInstructions(requestedOutput, assignmentDelivery)}`
+            : `${promptText}\n\nReturn the final result matching the assigned schema. If blocked, fill in the fields that say so.`;
       // A scheduled side session can leave the last visible answer outside the conversation we resume.
       // An undelivered send stays in the retry handoff until a prompt reaches the provider.
       const earlierRuns = projection.runs.filter((source) => source.ordinal < followUp.ordinal);
@@ -4012,6 +4024,7 @@ export const layer: Layer.Layer<
         ),
         recoverLostNativeSession,
         ...(agentProfileInstructions === null ? {} : { agentProfileInstructions }),
+        ...(providerOutputSchema === undefined ? {} : { providerOutputSchema }),
         loadInheritedBackgroundTurnItems: runControls.loadInheritedBackgroundTurnItems,
         ...(!pendingBackgroundTasks?.length
           ? {}
