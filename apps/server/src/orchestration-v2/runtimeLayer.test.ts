@@ -6018,184 +6018,366 @@ it.layer(layerAgentTeamManagement)("agent team management", (it) => {
   );
 });
 
-it.layer(layerAgentTeamManagement)("agent assignment suspension", (it) => {
-  it.effect("suspends a quota-limited assignment and verifies its uncommitted checkpoint", () =>
-    Effect.gen(function* () {
-      const teams = yield* AgentTeamManager.AgentTeamManager;
-      const assignments = yield* AgentAssignments.AgentAssignments;
-      const projects = yield* ProjectService.ProjectService;
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-      const quota = yield* AgentTeamTestQuota;
-      const fs = yield* FileSystem.FileSystem;
-      const git = yield* GitVcsDriver.GitVcsDriver;
-      const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
-      const runGit = (args: readonly string[]) =>
-        git.execute({ cwd, args, operation: "test.suspension" });
-      yield* runGit(["init", "-b", "main"]);
-      yield* runGit([
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.com",
-        "commit",
-        "--allow-empty",
-        "-m",
-        "Base",
-      ]);
-      const projectId = ProjectId.make("agent-suspension");
-      const manager = ThreadId.make("suspension-manager");
-      const threadId = ThreadId.make("suspension-worker");
-      const agentId = TeamAgentId.make(threadId);
-      yield* projects.create({
-        commandId: CommandId.make("suspension-project"),
-        projectId,
-        title: "Suspension project",
-        workspaceRoot: cwd,
-      });
-      for (const id of [manager, threadId]) {
-        yield* orchestrator.dispatch({
-          type: "thread.create",
-          commandId: CommandId.make(`${id}:create`),
-          threadId: id,
-          createdBy: "user",
-          creationSource: "web",
-          projectId,
-          title: id,
-          modelSelection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: "main",
-          worktreePath: null,
+for (const reason of ["quota", "manual"] as const) {
+  it.layer(layerAgentTeamManagement)(`agent assignment ${reason} suspension`, (it) => {
+    it.effect("verifies the Git checkpoint and resumes the same assignment with a new run", () =>
+      Effect.gen(function* () {
+        const teams = yield* AgentTeamManager.AgentTeamManager;
+        const assignments = yield* AgentAssignments.AgentAssignments;
+        const projects = yield* ProjectService.ProjectService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const quota = yield* AgentTeamTestQuota;
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const fs = yield* FileSystem.FileSystem;
+        const git = yield* GitVcsDriver.GitVcsDriver;
+        const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+        const runGit = (args: readonly string[]) =>
+          git.execute({ cwd, args, operation: "test.suspension" });
+        yield* runGit(["init", "-b", "main"]);
+        yield* runGit([
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.com",
+          "commit",
+          "--allow-empty",
+          "-m",
+          "Base",
+        ]);
+        yield* settings.updateSettings({
+          worktreesDirectory: yield* fs.realPath(yield* fs.makeTempDirectoryScoped()),
+          providerInstances: { [claudeInstanceId]: { driver: claudeDriver, enabled: true } },
         });
-      }
-      const profile = {
-        instructions: "Prepare the candidate.",
-        instructionRequirement: "application",
-        modelSelection,
-        humanChannel: "manager",
-        outputMode: "structured",
-        nativeTools: [],
-        teamMcpServers: [],
-      } satisfies AgentProfile;
-      yield* teams.bootstrap(
-        {
-          threadId: manager,
-          team: { id: AgentTeamId.make(projectId), projectId, name: "Suspension" },
-          root: {
-            id: TeamAgentId.make(manager),
-            name: "Manager",
-            profile: {
-              ...profile,
-              nativeTools: ["t3_agent_team_read", "t3_agent_team_write"],
+        const projectId = ProjectId.make("agent-suspension");
+        const manager = ThreadId.make("suspension-manager");
+        const threadId = ThreadId.make("suspension-worker");
+        const agentId = TeamAgentId.make(threadId);
+        yield* projects.create({
+          commandId: CommandId.make("suspension-project"),
+          projectId,
+          title: "Suspension project",
+          workspaceRoot: cwd,
+        });
+        for (const id of [manager, threadId]) {
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`${id}:create`),
+            threadId: id,
+            createdBy: "user",
+            creationSource: "web",
+            projectId,
+            title: id,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: "main",
+            worktreePath: null,
+          });
+        }
+        const profile = {
+          instructions: "Prepare the candidate.",
+          instructionRequirement: "application",
+          modelSelection,
+          humanChannel: "manager",
+          outputMode: "structured",
+          nativeTools: ["t3_submit_output"],
+          alternativeModelSelections: [balancedClaude],
+          teamMcpServers: [],
+        } satisfies AgentProfile;
+        yield* teams.bootstrap(
+          {
+            threadId: manager,
+            team: { id: AgentTeamId.make(projectId), projectId, name: "Suspension" },
+            root: {
+              id: TeamAgentId.make(manager),
+              name: "Manager",
+              profile: {
+                ...profile,
+                nativeTools: ["t3_agent_team_read", "t3_agent_team_write", "t3_submit_output"],
+              },
             },
           },
-        },
-        "test",
-      );
-      yield* teams.write(manager, {
-        action: "create_agent",
-        agent: { id: agentId, name: "Worker", profile },
-      });
-      yield* teams.write(manager, { action: "adopt_thread", agentId, threadId });
+          "test",
+        );
+        yield* teams.write(manager, {
+          action: "create_agent",
+          agent: { id: agentId, name: "Worker", profile },
+        });
+        yield* teams.write(manager, { action: "adopt_thread", agentId, threadId });
 
-      const captured = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
-      const started = yield* Deferred.make<void>();
-      const saved = yield* Deferred.make<void>();
-      const release = yield* Deferred.make<void>();
-      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
-      const file = `${cwd}/in-progress.txt`;
-      const adapter = makeCapturingCodexAdapter(captured, {
-        modelSelection,
-        response: "Unreachable",
-        holdTurn: fs
-          .writeFileString(file, "Keep the local work\n")
-          .pipe(
-            Effect.orDie,
-            Effect.andThen(Deferred.succeed(started, undefined)),
-            Effect.andThen(Deferred.await(release)),
+        const captured = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const started = yield* Deferred.make<string>();
+        const saved = yield* Deferred.make<void>();
+        const nextStarted = yield* Deferred.make<string>();
+        const release = yield* Deferred.make<void>();
+        const releaseNext = yield* Deferred.make<void>();
+        yield* Effect.addFinalizer(() =>
+          Deferred.succeed(release, undefined).pipe(
+            Effect.andThen(Deferred.succeed(releaseNext, undefined)),
           ),
-      });
-      yield* Effect.acquireRelease(
-        Effect.sync(() =>
-          vi.spyOn(orchestrationAdapter, "openSession").mockImplementation(adapter.openSession),
-        ),
-        (spy) =>
-          Effect.sync(() => {
-            spy.mockRestore();
-          }),
-      );
-      const advance = assignments.advanceSuspension;
-      yield* Effect.acquireRelease(
-        Effect.sync(() =>
-          vi
-            .spyOn(assignments, "advanceSuspension")
-            .mockImplementation((id, change) =>
-              advance(id, change).pipe(
-                Effect.tap((changed) =>
-                  changed && change.action === "checkpoint"
-                    ? Deferred.succeed(saved, undefined)
-                    : Effect.void,
+        );
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi.spyOn(orchestrationAdapter, "openSession").mockImplementation((input) => {
+              const worktree = input.runtimePolicy.cwd ?? cwd;
+              return makeCapturingCodexAdapter(captured, {
+                modelSelection,
+                response: "Unreachable",
+                holdTurn: fs
+                  .writeFileString(`${worktree}/in-progress.txt`, "Keep the local work\n")
+                  .pipe(
+                    Effect.orDie,
+                    Effect.andThen(Deferred.succeed(started, worktree)),
+                    Effect.andThen(Deferred.await(release)),
+                  ),
+              }).openSession(input);
+            }),
+          ),
+          (spy) =>
+            Effect.sync(() => {
+              spy.mockRestore();
+            }),
+        );
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi
+              .spyOn(claudeProviderInstance.orchestrationAdapter, "openSession")
+              .mockImplementation((input) =>
+                makeCapturingCodexAdapter(captured, {
+                  modelSelection: balancedClaude,
+                  providerIdentity: { instanceId: claudeInstanceId, driver: claudeDriver },
+                  response: "Done",
+                  holdTurn: Deferred.succeed(nextStarted, input.runtimePolicy.cwd ?? cwd).pipe(
+                    Effect.andThen(Deferred.await(releaseNext)),
+                  ),
+                }).openSession(input),
+              ),
+          ),
+          (spy) =>
+            Effect.sync(() => {
+              spy.mockRestore();
+            }),
+        );
+        const advance = assignments.advanceSuspension;
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi
+              .spyOn(assignments, "advanceSuspension")
+              .mockImplementation((id, change) =>
+                advance(id, change).pipe(
+                  Effect.tap((changed) =>
+                    changed && change.action === "checkpoint"
+                      ? Deferred.succeed(saved, undefined)
+                      : Effect.void,
+                  ),
                 ),
               ),
+          ),
+          (spy) =>
+            Effect.sync(() => {
+              spy.mockRestore();
+            }),
+        );
+        yield* SubscriptionRef.set(quota, { primary: 25 });
+        yield* teams.startQueue;
+        const drive = yield* Effect.forever(
+          Effect.raceAll(EffectOutbox.EFFECT_LANES.map(worker.awaitWork)).pipe(
+            Effect.andThen(worker.drain()),
+          ),
+        ).pipe(Effect.forkScoped);
+        const assignmentId = AgentAssignmentId.make("interrupted-by-quota");
+        const taskId = AgentTaskId.make("interrupted-by-quota");
+        const accepted = yield* teams.write(manager, {
+          action: "assign",
+          agentId,
+          assignmentId,
+          task: {
+            id: taskId,
+            title: "Prepare a patch",
+            writeRepository: cwd,
+            predecessors: [],
+            delivery: {
+              version: 1,
+              input: 42,
+              inputSchema: { type: "integer" },
+              resultSchema: { type: "boolean" },
+            },
+          },
+        });
+        assert("assignment" in accepted && accepted.assignment.runId !== null);
+        const firstRun = accepted.assignment.runId;
+        const worktree = yield* Effect.raceFirst(Deferred.await(started), Fiber.join(drive)).pipe(
+          Effect.timeout("10 seconds"),
+        );
+        assert.equal(worktree, accepted.assignment.worktreePath);
+        assert.notEqual(worktree, cwd);
+        assert.isTrue(yield* assignments.hasOccupiedSlot);
+        if (reason === "manual") {
+          yield* teams.write(manager, {
+            action: "request_suspension",
+            assignmentId,
+            suspensionId: AgentAssignmentSuspensionId.make("manual-worktree-pause"),
+            runId: firstRun,
+          });
+        } else {
+          yield* SubscriptionRef.set(quota, { primary: 93 });
+        }
+        yield* Effect.raceFirst(Deferred.await(saved), Fiber.join(drive)).pipe(
+          Effect.timeout("12 seconds"),
+        );
+        const managed = yield* teams.read(manager, { action: "assignment", assignmentId });
+        assert("assignment" in managed);
+        const suspension = managed.pendingSuspension;
+        const checkpoint = suspension?.checkpoint;
+        assert(suspension && checkpoint != null);
+        assert.equal(suspension.reason, reason);
+        assert.equal(managed.assignment.runId, accepted.assignment.runId);
+        assert.isNull(managed.assignment.settledAt);
+        assert.isNull(Option.getOrThrow(yield* assignments.getTask(taskId)).completedAt);
+        assert.isFalse(yield* assignments.hasOccupiedSlot);
+        const { runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
+        assert.deepEqual(
+          runs.map(({ status }) => status),
+          ["interrupted"],
+        );
+        assert.equal(
+          (yield* runGit(["show", `${checkpoint.ref}:in-progress.txt`])).stdout,
+          "Keep the local work\n",
+        );
+        const file = `${worktree}/in-progress.txt`;
+        assert.equal(yield* fs.readFileString(file), "Keep the local work\n");
+        if (reason === "manual") {
+          yield* SubscriptionRef.set(quota, { primary: 93, claude: 22 });
+          assert.isFalse(Option.isSome(yield* Deferred.poll(nextStarted)));
+          assert.isFalse(
+            (yield* assignments.listPendingAdmissions).some(({ id }) => id === assignmentId),
+          );
+          const manualRequest = {
+            action: "resume_assignment",
+            assignmentId,
+            suspensionId: suspension.id,
+          } as const;
+          const requested = yield* teams.write(manager, manualRequest);
+          assert("suspension" in requested && requested.suspension.resumeRequestedAt != null);
+        } else {
+          const deniedCheckout = yield* Deferred.make<void>();
+          const record = assignments.recordAdmission;
+          yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              vi
+                .spyOn(assignments, "recordAdmission")
+                .mockImplementation((request, capacity, wait) =>
+                  record(request, capacity, wait).pipe(
+                    Effect.tap(() =>
+                      wait === "checkpoint_unavailable"
+                        ? Deferred.succeed(deniedCheckout, undefined)
+                        : Effect.void,
+                    ),
+                  ),
+                ),
             ),
-        ),
-        (spy) =>
-          Effect.sync(() => {
-            spy.mockRestore();
+            (spy) =>
+              Effect.sync(() => {
+                spy.mockRestore();
+              }),
+          );
+          const gitWorktree = (args: readonly string[]) =>
+            git.execute({ cwd: worktree, args, operation: "test.resumeBase" });
+          const base = (yield* gitWorktree(["rev-parse", "HEAD"])).stdout.trim();
+          yield* gitWorktree([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Move the checkout base",
+          ]);
+          yield* SubscriptionRef.set(quota, { primary: 93, claude: 22 });
+          yield* Deferred.await(deniedCheckout).pipe(Effect.timeout("12 seconds"));
+          const blocked = yield* teams.read(manager, { action: "assignment", assignmentId });
+          assert("assignment" in blocked);
+          assert.equal(blocked.assignment.runId, firstRun);
+          assert.equal(blocked.admission?.waitReason, "checkpoint_unavailable");
+          assert.isFalse(yield* assignments.hasOccupiedSlot);
+          yield* gitWorktree(["reset", "--soft", base]);
+          yield* SubscriptionRef.set(quota, { primary: 93, claude: 23 });
+        }
+        assert.equal(
+          yield* Effect.raceFirst(Deferred.await(nextStarted), Fiber.join(drive)).pipe(
+            Effect.timeout("12 seconds"),
+          ),
+          worktree,
+        );
+        const resumed = Option.getOrThrow(yield* assignments.getAssignment(assignmentId));
+        assert(resumed.runId !== null);
+        assert.notEqual(resumed.runId, firstRun);
+        assert.notEqual(resumed.messageId, accepted.assignment.messageId);
+        assert.equal(resumed.attempt, accepted.assignment.attempt + 1);
+        assert.equal(resumed.profileRevision, accepted.assignment.profileRevision);
+        assert.deepEqual(resumed.modelSelection, balancedClaude);
+        assert.isTrue(yield* assignments.hasOccupiedSlot);
+        assert.equal(yield* fs.readFileString(file), "Keep the local work\n");
+        assert.isTrue(Option.isNone(yield* assignments.getPendingSuspension(assignmentId)));
+        if (reason === "manual") {
+          const duplicate = yield* teams.write(manager, {
+            action: "resume_assignment",
+            assignmentId,
+            suspensionId: suspension.id,
+          });
+          assert("suspension" in duplicate && duplicate.suspension.resumedAt != null);
+          assert.equal(
+            Option.getOrThrow(yield* assignments.getAssignment(assignmentId)).runId,
+            resumed.runId,
+          );
+        }
+        const turns = yield* Ref.get(captured);
+        assert.lengthOf(turns, 2);
+        assert.include(turns[1]!.text, checkpoint.ref);
+        assert.include(turns[1]!.text, "Input: 42");
+        const late = yield* Effect.result(
+          orchestrator.dispatch({
+            type: "run.output.submit",
+            commandId: CommandId.make("obsolete-checkpoint-output"),
+            threadId,
+            runId: firstRun,
+            value: false,
           }),
-      );
-      yield* SubscriptionRef.set(quota, { primary: 25 });
-      yield* teams.startQueue.pipe(
+        );
+        assert.equal(late._tag, "Failure");
+        assert.isNull(Option.getOrThrow(yield* assignments.getTask(taskId)).completedAt);
+        yield* orchestrator.dispatch({
+          type: "run.output.submit",
+          commandId: CommandId.make("current-checkpoint-output"),
+          threadId,
+          runId: resumed.runId,
+          value: true,
+        });
+        yield* Deferred.succeed(releaseNext, undefined);
+        const completed = yield* threads.waitForThread({
+          projectId,
+          threadId,
+          runId: resumed.runId,
+          timeoutMs: 5_000,
+        });
+        assert.equal(completed.run?.status, "completed");
+        const finished = Option.getOrThrow(yield* assignments.getAssignment(assignmentId));
+        assert.equal(finished.outcome, "completed");
+        assert.equal(finished.result?.value, true);
+        assert.isNotNull(Option.getOrThrow(yield* assignments.getTask(taskId)).completedAt);
+      }).pipe(
+        TestClock.withLive,
         Effect.provideService(
           ConfigProvider.ConfigProvider,
           ConfigProvider.fromUnknown({ T3CODE_AGENT_CHECKPOINT_GRACE_SECONDS: 0 }),
         ),
-      );
-      const drive = yield* Effect.forever(
-        Effect.raceAll(EffectOutbox.EFFECT_LANES.map(worker.awaitWork)).pipe(
-          Effect.andThen(worker.drain()),
-        ),
-      ).pipe(Effect.forkScoped);
-      const assignmentId = AgentAssignmentId.make("interrupted-by-quota");
-      const taskId = AgentTaskId.make("interrupted-by-quota");
-      const accepted = yield* teams.write(manager, {
-        action: "assign",
-        agentId,
-        assignmentId,
-        task: { id: taskId, title: "Prepare a patch", writeRepository: null, predecessors: [] },
-      });
-      assert("assignment" in accepted && accepted.assignment.runId !== null);
-      yield* Effect.raceFirst(Deferred.await(started), Fiber.join(drive)).pipe(
-        Effect.timeout("5 seconds"),
-      );
-      assert.isTrue(yield* assignments.hasOccupiedSlot);
-      yield* SubscriptionRef.set(quota, { primary: 93 });
-      yield* Effect.raceFirst(Deferred.await(saved), Fiber.join(drive)).pipe(
-        Effect.timeout("12 seconds"),
-      );
-      const managed = yield* teams.read(manager, { action: "assignment", assignmentId });
-      assert("assignment" in managed);
-      const checkpoint = managed.pendingSuspension?.checkpoint;
-      assert(checkpoint != null);
-      assert.equal(managed.pendingSuspension?.reason, "quota");
-      assert.equal(managed.assignment.runId, accepted.assignment.runId);
-      assert.isNull(managed.assignment.settledAt);
-      assert.isNull(Option.getOrThrow(yield* assignments.getTask(taskId)).completedAt);
-      assert.isFalse(yield* assignments.hasOccupiedSlot);
-      const { runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
-      assert.deepEqual(
-        runs.map(({ status }) => status),
-        ["interrupted"],
-      );
-      assert.equal(
-        (yield* runGit(["show", `${checkpoint.ref}:in-progress.txt`])).stdout,
-        "Keep the local work\n",
-      );
-      assert.equal(yield* fs.readFileString(file), "Keep the local work\n");
-    }).pipe(TestClock.withLive),
-  );
-});
+      ),
+    );
+  });
+}
 
 it.layer(layerAgentTeamManagement)("agent provider routing", (it) => {
   it.effect("routes a queued assignment to the compatible provider with the most quota", () =>

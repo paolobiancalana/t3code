@@ -1,5 +1,6 @@
 import {
   AGENT_ASSIGNMENT_MESSAGE_PREFIX,
+  AGENT_ASSIGNMENT_RESUME_PREFIX,
   AgentAssignment,
   AgentAssignmentId,
   type AgentAssignmentOutcome,
@@ -68,6 +69,8 @@ const rejections = {
   assignment_run_changed: "The requested run is no longer active for this assignment.",
   suspension_conflict: "The assignment already has a pending suspension request.",
   suspension_unavailable: "The manual suspension request is unavailable.",
+  resume_unavailable: "The assignment has no verified checkpoint for this suspension.",
+  checkpoint_unavailable: "The checkout no longer matches the verified checkpoint.",
   candidate_unavailable: "The candidate requires a completed write assignment.",
   candidate_changed: "The candidate revision has changed.",
   candidate_evidence_invalid:
@@ -140,9 +143,16 @@ interface WorkspaceRelease {
   readonly workspace: WorkspacePlan;
   readonly result: WorkspaceReleaseResult | null;
 }
+interface AgentAssignmentResumeSource {
+  readonly checkpoint: AgentSuspensionCheckpoint;
+  readonly runId: RunId;
+  readonly handoff: string | null;
+}
+
 interface AgentAssignmentLaunch {
   readonly assignment: AgentAssignment;
   readonly projectId: ProjectId;
+  readonly resumeFrom: AgentAssignmentResumeSource | null;
   readonly instruction: string;
   readonly delivery: AgentTaskDelivery | null;
   readonly writeRepository: string | null;
@@ -183,6 +193,18 @@ export class AgentAssignments extends Context.Service<
     readonly getPendingSuspension: (
       id: AgentAssignmentId,
     ) => Effect.Effect<Option.Option<AgentAssignmentSuspension>, AssignmentError>;
+    readonly getResumeSource: (
+      id: AgentAssignmentId,
+    ) => Effect.Effect<Option.Option<AgentAssignmentResumeSource>, AssignmentError>;
+    readonly requestResume: (
+      id: AgentAssignmentId,
+      suspensionId: AgentAssignmentSuspensionId,
+    ) => Effect.Effect<AgentAssignmentSuspension, AssignmentError>;
+    readonly claimResume: (
+      assignment: AgentAssignment,
+      suspension: AgentAssignmentSuspension,
+      selection: ModelSelection,
+    ) => Effect.Effect<AgentAssignment, AssignmentError>;
     readonly hasSuspensionBarrier: (threadId: ThreadId) => Effect.Effect<boolean, AssignmentError>;
     readonly listSuspensionWork: Effect.Effect<
       readonly {
@@ -268,7 +290,9 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const assignmentColumns = sql`
     id, task_id AS "taskId", agent_id AS "agentId", assigned_by AS "assignedBy",
-    thread_id AS "threadId", ${AGENT_ASSIGNMENT_MESSAGE_PREFIX} || id AS "messageId",
+    thread_id AS "threadId", CASE WHEN resumed_from IS NULL
+      THEN ${AGENT_ASSIGNMENT_MESSAGE_PREFIX} || id
+      ELSE ${AGENT_ASSIGNMENT_RESUME_PREFIX} || attempt || ':' || id END AS "messageId",
     profile_revision AS "profileRevision", model_selection_json AS "modelSelection", attempt,
     worktree_path AS "worktreePath", run_id AS "runId", claimed_at AS "claimedAt",
     outcome, settled_at AS "settledAt", result_json AS result
@@ -302,7 +326,8 @@ const make = Effect.gen(function* () {
     suspension.requested_at AS "requestedAt", suspension.checkpoint_deadline_at AS "checkpointDeadlineAt",
     suspension.withdrawn_at AS "withdrawnAt", suspension.withdrawn_by AS "withdrawnBy",
     suspension.stop_requested_at AS "stopRequestedAt", suspension.checkpoint_json AS "checkpoint",
-    suspension.block_reason AS "blockReason"
+    suspension.block_reason AS "blockReason",
+    suspension.resume_requested_at AS "resumeRequestedAt", suspension.resumed_at AS "resumedAt"
   `;
   const findSuspension = SqlSchema.findOneOption({
     Request: AgentAssignmentSuspensionId,
@@ -319,7 +344,29 @@ const make = Effect.gen(function* () {
       SELECT ${suspensionColumns} FROM agent_assignment_suspensions AS suspension
       JOIN agent_assignments AS assignment ON assignment.id = suspension.assignment_id
       WHERE assignment.id = ${id} AND assignment.settled_at IS NULL
-        AND assignment.run_id = suspension.run_id AND suspension.withdrawn_at IS NULL
+        AND assignment.run_id = suspension.run_id AND suspension.withdrawn_at IS NULL AND suspension.resumed_at IS NULL
+    `,
+  });
+  const findResumeSource = SqlSchema.findOneOption({
+    Request: AgentAssignmentId,
+    Result: Schema.Struct({
+      runId: AgentAssignmentSuspension.fields.runId,
+      checkpoint: suspensionCheckpointJson,
+      handoff: Schema.NullOr(Schema.String),
+    }),
+    execute: (id) => sql`
+      SELECT suspension.run_id AS "runId", suspension.checkpoint_json AS checkpoint, (
+        SELECT substr(ltrim(json_extract(message.payload_json, '$.text')), 1, 2000)
+        FROM orchestration_v2_projection_messages AS message
+        WHERE message.thread_id = assignment.thread_id AND message.run_id = suspension.run_id
+          AND message.role = 'assistant' AND message.streaming = 0
+          AND substr(ltrim(json_extract(message.payload_json, '$.text')), 1,
+            length(${ASSIGNMENT_CHECKPOINT_HANDOFF})) = ${ASSIGNMENT_CHECKPOINT_HANDOFF}
+        ORDER BY message.updated_at DESC, message.message_id DESC LIMIT 1
+      ) AS handoff
+      FROM agent_assignments AS assignment
+      JOIN agent_assignment_suspensions AS suspension ON suspension.id = assignment.resumed_from
+      WHERE assignment.id = ${id}
     `,
   });
   const findTask = SqlSchema.findOneOption({
@@ -446,7 +493,7 @@ const make = Effect.gen(function* () {
             JOIN orchestration_v2_projection_messages AS steer
               ON steer.message_id = ${ASSIGNMENT_CHECKPOINT_MESSAGE_PREFIX} || suspension.id
               AND steer.run_id = run.run_id AND steer.thread_id = run.thread_id
-            WHERE suspension.run_id = run.run_id AND suspension.withdrawn_at IS NULL
+            WHERE suspension.run_id = run.run_id AND suspension.withdrawn_at IS NULL AND suspension.resumed_at IS NULL
               AND ${ASSIGNMENT_CHECKPOINT_HANDOFF} = (
                 SELECT substr(ltrim(json_extract(answer.payload_json, '$.text')), 1,
                   length(${ASSIGNMENT_CHECKPOINT_HANDOFF}))
@@ -645,6 +692,13 @@ const make = Effect.gen(function* () {
         WHERE cancelled_at IS NULL AND (wait_capacity_json IS NOT NULL OR wait_reason IS NOT NULL)
         UNION
         SELECT id FROM agent_assignments WHERE run_id IS NULL AND settled_at IS NULL
+        UNION
+        SELECT assignment.id FROM agent_assignments AS assignment
+        JOIN agent_assignment_suspensions AS suspension ON suspension.assignment_id = assignment.id
+          AND suspension.run_id = assignment.run_id
+        WHERE assignment.suspended_at IS NOT NULL AND assignment.settled_at IS NULL
+          AND suspension.withdrawn_at IS NULL AND suspension.resumed_at IS NULL
+          AND (suspension.reason = 'quota' OR suspension.resume_requested_at IS NOT NULL)
       )
       SELECT admission.id, manager.thread_id AS "managerThreadId"
       FROM pending
@@ -654,9 +708,10 @@ const make = Effect.gen(function* () {
         ON manager.team_id = admission.team_id AND ('agent:' || manager.id) = admission.assigned_by
       WHERE admission.cancelled_at IS NULL
         AND admission.wait_reason IS NOT 'launch_failed' AND admission.wait_reason IS NOT 'task_unavailable'
-        AND (assignment.id IS NULL OR (assignment.run_id IS NULL AND assignment.settled_at IS NULL))
+        AND (assignment.id IS NULL OR ((assignment.run_id IS NULL OR assignment.suspended_at IS NOT NULL)
+          AND assignment.settled_at IS NULL))
       ORDER BY
-        assignment.id IS NULL,
+        (assignment.id IS NULL OR assignment.run_id IS NOT NULL),
         CASE
           WHEN admission.priority IN ('review', 'qa') THEN 0
           WHEN admission.priority = 'unblock' AND EXISTS (
@@ -684,7 +739,7 @@ const make = Effect.gen(function* () {
         OR EXISTS (
           SELECT 1 FROM agent_assignment_suspensions AS suspension
           WHERE suspension.assignment_id = assignment.id AND suspension.run_id = run.run_id
-            AND suspension.withdrawn_at IS NULL
+            AND suspension.withdrawn_at IS NULL AND suspension.resumed_at IS NULL
         )
       )
     LIMIT 1
@@ -695,7 +750,17 @@ const make = Effect.gen(function* () {
   );
   const markSlotWaits = sql`
     UPDATE agent_assignment_admissions SET wait_reason = 'slot_busy'
-    WHERE wait_reason = 'queued' AND cancelled_at IS NULL
+    WHERE cancelled_at IS NULL AND (wait_reason = 'queued' OR (
+      wait_reason IS NULL AND wait_capacity_json IS NULL AND EXISTS (
+        SELECT 1 FROM agent_assignments AS assignment
+        JOIN agent_assignment_suspensions AS suspension ON suspension.assignment_id = assignment.id
+          AND suspension.run_id = assignment.run_id
+        WHERE assignment.id = agent_assignment_admissions.id
+          AND assignment.suspended_at IS NOT NULL AND assignment.settled_at IS NULL
+          AND suspension.withdrawn_at IS NULL AND suspension.resumed_at IS NULL
+          AND (suspension.reason = 'quota' OR suspension.resume_requested_at IS NOT NULL)
+      )
+    ))
   `.pipe(Effect.asVoid, Effect.mapError(assignmentError));
 
   const unblocksTask = Effect.fn("AgentAssignments.unblocksTask")(
@@ -711,6 +776,17 @@ const make = Effect.gen(function* () {
     NodeSqliteClient.readOnly,
     Effect.mapError(assignmentError),
   );
+
+  const requirePredecessors = Effect.fn("AgentAssignments.requirePredecessors")(function* (
+    taskId: AgentTaskId,
+  ) {
+    const waiting = yield* sql`
+      SELECT 1 FROM agent_task_predecessors AS link
+      JOIN agent_tasks AS predecessor ON predecessor.id = link.predecessor_id
+      WHERE link.task_id = ${taskId} AND predecessor.completed_at IS NULL LIMIT 1
+    `;
+    if (waiting.length !== 0) return yield* new AgentAssignmentRejected({ reason: "task_waiting" });
+  });
 
   const claim = Effect.fn("AgentAssignments.claim")(
     function* (input: ClaimAgentAssignment, selection?: ModelSelection) {
@@ -743,14 +819,7 @@ const make = Effect.gen(function* () {
           return yield* new AgentAssignmentRejected({ reason: "admission_pending" });
         }
       }
-      const waiting = yield* sql`
-        SELECT 1 FROM agent_task_predecessors AS link
-        JOIN agent_tasks AS predecessor ON predecessor.id = link.predecessor_id
-        WHERE link.task_id = ${input.taskId} AND predecessor.completed_at IS NULL LIMIT 1
-      `;
-      if (waiting.length !== 0) {
-        return yield* new AgentAssignmentRejected({ reason: "task_waiting" });
-      }
+      yield* requirePredecessors(input.taskId);
       const eligible = yield* findEligibleThread(input);
       if (Option.isNone(eligible)) {
         return yield* new AgentAssignmentRejected({ reason: "agent_unavailable" });
@@ -900,6 +969,82 @@ const make = Effect.gen(function* () {
     Effect.mapError(assignmentError),
   );
 
+  const requestResume: AgentAssignments["Service"]["requestResume"] = Effect.fn(
+    "AgentAssignments.requestResume",
+  )(
+    function* (id, suspensionId) {
+      const suspension = Option.getOrUndefined(yield* findSuspension(suspensionId));
+      if (suspension?.assignmentId !== id || suspension.checkpoint == null)
+        return yield* new AgentAssignmentRejected({ reason: "resume_unavailable" });
+      if (suspension.resumedAt != null) {
+        yield* sql`
+        UPDATE agent_assignment_admissions SET wait_reason = 'queued'
+        WHERE id = ${id} AND wait_reason = 'launch_failed' AND EXISTS (
+          SELECT 1 FROM agent_assignments AS assignment
+          WHERE assignment.id = ${id} AND assignment.resumed_from = ${suspensionId}
+            AND assignment.run_id IS NULL AND assignment.settled_at IS NULL
+        )
+      `;
+        return suspension;
+      }
+      if (suspension.resumeRequestedAt != null) return suspension;
+      const pending = yield* findPendingSuspension(id);
+      if (Option.isNone(pending) || pending.value.id !== suspensionId)
+        return yield* new AgentAssignmentRejected({ reason: "resume_unavailable" });
+      const resumeRequestedAt = DateTime.formatIso(yield* DateTime.now);
+      yield* sql`
+      UPDATE agent_assignment_suspensions SET resume_requested_at = ${resumeRequestedAt}
+      WHERE id = ${suspensionId}
+    `;
+      return { ...suspension, resumeRequestedAt };
+    },
+    sql.withTransaction,
+    Effect.mapError(assignmentError),
+  );
+
+  const claimResume: AgentAssignments["Service"]["claimResume"] = Effect.fn(
+    "AgentAssignments.claimResume",
+  )(
+    function* (expected, suspension, selection) {
+      const assignment = yield* requireAssignment(expected.id);
+      const pending = Option.getOrUndefined(yield* findPendingSuspension(assignment.id));
+      if (
+        pending?.id !== suspension.id ||
+        pending.checkpoint == null ||
+        (pending.reason === "manual" && pending.resumeRequestedAt == null) ||
+        assignment.runId !== expected.runId
+      )
+        return yield* new AgentAssignmentRejected({ reason: "resume_unavailable" });
+      const eligible = Option.getOrUndefined(yield* findEligibleThread(assignment));
+      if (eligible?.threadId !== assignment.threadId)
+        return yield* new AgentAssignmentRejected({ reason: "agent_unavailable" });
+      if (eligible.worktreePath !== expected.worktreePath)
+        return yield* new AgentAssignmentRejected({ reason: "checkpoint_unavailable" });
+      yield* requireIdleThread(assignment.threadId);
+      yield* requirePredecessors(assignment.taskId);
+      yield* requireRegisteredRepository(eligible.teamId, eligible.writeRepository);
+      const model = yield* Schema.encodeEffect(modelSelectionJson)(selection);
+      const now = DateTime.formatIso(yield* DateTime.now);
+      const rows = yield* sql`
+      UPDATE OR IGNORE agent_assignments
+      SET suspended_at = NULL, run_id = NULL, resumed_from = ${pending.id},
+        model_selection_json = ${model}, attempt = (
+          SELECT MAX(previous.attempt) + 1 FROM agent_assignments AS previous
+          WHERE previous.task_id = ${assignment.taskId}
+        )
+      WHERE id = ${assignment.id} AND run_id = ${pending.runId}
+        AND settled_at IS NULL AND suspended_at IS NOT NULL
+      RETURNING id
+    `;
+      if (rows.length === 0)
+        return yield* new AgentAssignmentRejected({ reason: "assignment_conflict" });
+      yield* sql`UPDATE agent_assignment_suspensions SET resumed_at = ${now} WHERE id = ${pending.id}`;
+      return yield* requireAssignment(assignment.id);
+    },
+    sql.withTransaction,
+    Effect.mapError(assignmentError),
+  );
+
   const listSuspensionWork = sql<{
     readonly id: AgentAssignmentId;
     readonly threadId: ThreadId;
@@ -910,7 +1055,7 @@ const make = Effect.gen(function* () {
     JOIN orchestration_v2_projection_runs AS run
       ON run.run_id = assignment.run_id AND run.thread_id = assignment.thread_id
     LEFT JOIN agent_assignment_suspensions AS suspension ON suspension.assignment_id = assignment.id
-      AND suspension.run_id = run.run_id AND suspension.withdrawn_at IS NULL
+      AND suspension.run_id = run.run_id AND suspension.withdrawn_at IS NULL AND suspension.resumed_at IS NULL
     WHERE assignment.settled_at IS NULL AND assignment.suspended_at IS NULL AND (
       suspension.id IS NOT NULL OR (
         run.status IN ${sql.in(ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES)} AND EXISTS (
@@ -924,10 +1069,14 @@ const make = Effect.gen(function* () {
     function* (threadId: ThreadId) {
       const rows = yield* sql`
         SELECT 1 FROM agent_assignments AS assignment
-        JOIN agent_assignment_suspensions AS suspension ON suspension.assignment_id = assignment.id
-          AND suspension.run_id = assignment.run_id AND suspension.withdrawn_at IS NULL
-        WHERE assignment.thread_id = ${threadId} AND assignment.settled_at IS NULL
-          AND suspension.stop_requested_at IS NOT NULL
+        WHERE assignment.thread_id = ${threadId} AND assignment.settled_at IS NULL AND (
+          (assignment.run_id IS NULL AND assignment.resumed_from IS NOT NULL) OR EXISTS (
+            SELECT 1 FROM agent_assignment_suspensions AS suspension
+            WHERE suspension.assignment_id = assignment.id AND suspension.run_id = assignment.run_id
+              AND suspension.withdrawn_at IS NULL AND suspension.resumed_at IS NULL
+              AND suspension.stop_requested_at IS NOT NULL
+          )
+        )
         LIMIT 1
       `;
       return rows.length !== 0;
@@ -1014,6 +1163,7 @@ const make = Effect.gen(function* () {
       writeRepository,
       threadWorkspace: worktreePath,
       workspacePlan: Option.getOrUndefined(plan)?.plan ?? null,
+      resumeFrom: Option.getOrNull(yield* findResumeSource(id)),
     } satisfies AgentAssignmentLaunch;
   });
 
@@ -1194,7 +1344,7 @@ const make = Effect.gen(function* () {
           AND NOT EXISTS (
             SELECT 1 FROM agent_assignment_suspensions AS suspension
             WHERE suspension.assignment_id = assignment.id AND suspension.run_id = run.run_id
-              AND suspension.withdrawn_at IS NULL
+              AND suspension.withdrawn_at IS NULL AND suspension.resumed_at IS NULL
           )
         )
       )
@@ -1328,6 +1478,13 @@ const make = Effect.gen(function* () {
       Effect.mapError(assignmentError),
     ),
     listSuspensionWork,
+    getResumeSource: Effect.fn("AgentAssignments.getResumeSource")(
+      findResumeSource,
+      NodeSqliteClient.readOnly,
+      Effect.mapError(assignmentError),
+    ),
+    requestResume,
+    claimResume,
     hasSuspensionBarrier,
     requestSuspensionForProviderLimit,
     advanceSuspension,

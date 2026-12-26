@@ -209,6 +209,19 @@ const make = Effect.gen(function* () {
         preparation.workspacePlan ??
         (yield* planWorkspace(assignment.id, repository, gitDirectory, threadWorkspace));
       const { worktreePath, previousPath, baseCommit } = workspace;
+      if (preparation.resumeFrom !== null) {
+        if (
+          workspace.gitDirectory !== gitDirectory ||
+          threadWorkspace !== worktreePath ||
+          preparation.resumeFrom.checkpoint.worktreePath !== worktreePath
+        ) {
+          return yield* new AgentAssignmentWorkspaceError({
+            message: "The assignment no longer owns its checkpoint checkout.",
+          });
+        }
+        yield* withWorkspaceLease(worktreePath, verify(workspace));
+        return workspace;
+      }
       if (
         workspace.gitDirectory !== gitDirectory ||
         (threadWorkspace !== previousPath && threadWorkspace !== worktreePath)

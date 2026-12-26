@@ -96,6 +96,7 @@ export const AgentAssignmentWaitReason = Schema.Literals([
   "assignment_conflict",
   "repository_unavailable",
   "launch_failed",
+  "checkpoint_unavailable",
 ]);
 export type AgentAssignmentWaitReason = typeof AgentAssignmentWaitReason.Type;
 
@@ -150,6 +151,11 @@ export const AgentTeamManagerWrite = Schema.Union([
     suspensionId: AgentAssignmentSuspensionId,
   }),
   Schema.Struct({
+    action: Schema.Literal("resume_assignment"),
+    assignmentId: AgentAssignmentId,
+    suspensionId: AgentAssignmentSuspensionId,
+  }),
+  Schema.Struct({
     action: Schema.Literal("publish_candidate"),
     ...PublishAgentCandidate.fields,
   }),
@@ -167,6 +173,7 @@ export const AgentTeamManagerReadResult = Schema.Union([
   Schema.Struct({
     assignment: AgentAssignment,
     pendingSuspension: Schema.optionalKey(AgentAssignmentSuspension),
+    admission: Schema.optionalKey(AgentAssignmentAdmission),
   }),
   Schema.Struct({
     capacity: AgentProviderCapacity,

@@ -49,14 +49,30 @@ export const AgentAssignmentSuspension = Schema.Struct({
   stopRequestedAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
   checkpoint: Schema.optionalKey(Schema.NullOr(AgentSuspensionCheckpoint)),
   blockReason: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  resumeRequestedAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  resumedAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
 });
 export type AgentAssignmentSuspension = typeof AgentAssignmentSuspension.Type;
 
 export const AGENT_ASSIGNMENT_MESSAGE_PREFIX = "message:agent-assignment:";
+export const AGENT_ASSIGNMENT_RESUME_PREFIX = "message:agent-assignment-resume:";
+
+export function isAgentAssignmentIdentifier(id: string): boolean {
+  return (
+    id.startsWith(AGENT_ASSIGNMENT_MESSAGE_PREFIX) || id.startsWith(AGENT_ASSIGNMENT_RESUME_PREFIX)
+  );
+}
 
 export function assignmentIdForMessage(messageId: MessageId): AgentAssignmentId | undefined {
-  if (!messageId.startsWith(AGENT_ASSIGNMENT_MESSAGE_PREFIX)) return undefined;
-  const remainder = messageId.slice(AGENT_ASSIGNMENT_MESSAGE_PREFIX.length);
+  const resumed = messageId.startsWith(AGENT_ASSIGNMENT_RESUME_PREFIX);
+  if (!resumed && !messageId.startsWith(AGENT_ASSIGNMENT_MESSAGE_PREFIX)) return undefined;
+  const prefix = resumed ? AGENT_ASSIGNMENT_RESUME_PREFIX : AGENT_ASSIGNMENT_MESSAGE_PREFIX;
+  const suffix = messageId.slice(prefix.length);
+  const separator = suffix.indexOf(":");
+  if (resumed && (separator === -1 || !/^[1-9][0-9]*$/.test(suffix.slice(0, separator)))) {
+    return undefined;
+  }
+  const remainder = resumed ? suffix.slice(separator + 1) : suffix;
   return remainder.trim() === remainder && remainder !== ""
     ? AgentAssignmentId.make(remainder)
     : undefined;

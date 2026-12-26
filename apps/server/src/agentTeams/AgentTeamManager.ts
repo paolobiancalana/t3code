@@ -1,6 +1,7 @@
 import {
   AgentAssignmentSuspensionId,
   type AgentAssignmentId,
+  type AgentAssignmentSuspension,
   type AgentTaskDelivery,
 } from "@t3tools/contracts/agentAssignment";
 import {
@@ -302,7 +303,15 @@ const make = Effect.gen(function* () {
         const pendingSuspension = Option.getOrUndefined(
           yield* assignments.getPendingSuspension(input.assignmentId),
         );
-        return { assignment, ...(pendingSuspension ? { pendingSuspension } : {}) };
+        return {
+          assignment,
+          ...(pendingSuspension ? { pendingSuspension } : {}),
+          ...(pendingSuspension?.checkpoint != null &&
+          admission &&
+          (admission.waitCapacity !== null || admission.waitReason != null)
+            ? { admission }
+            : {}),
+        };
       }
       if (input.action === "candidate") {
         const assignment = yield* requireAssignmentAccess(manager, input.assignmentId);
@@ -371,6 +380,12 @@ const make = Effect.gen(function* () {
               })
             : yield* assignments.withdrawManualSuspension({ id, assignmentId, actor });
         return { suspension };
+      }
+      if (input.action === "resume_assignment") {
+        yield* requireAssignmentAccess(manager, input.assignmentId);
+        return {
+          suspension: yield* assignments.requestResume(input.assignmentId, input.suspensionId),
+        };
       }
       if (input.action === "publish_candidate") {
         yield* requireAssignmentAccess(manager, input.assignmentId);
@@ -457,11 +472,17 @@ const make = Effect.gen(function* () {
   const tryClaim = Effect.fn("AgentTeamManager.tryClaim")(function* (
     id: AgentAssignmentId,
     managerThreadId: ThreadId | null,
+    check?: {
+      readonly suspension: AgentAssignmentSuspension | undefined;
+      readonly checkoutValid: boolean;
+    },
   ) {
+    const resume = check?.suspension;
     const admission = Option.getOrUndefined(yield* assignments.getAdmission(id));
     if (admission === undefined || admission.cancelledAt !== null) return;
     const existing = Option.getOrUndefined(yield* assignments.getAssignment(id));
-    if (existing && (existing.runId !== null || existing.settledAt !== null)) return;
+    if (existing?.settledAt != null || (existing?.runId != null && resume === undefined)) return;
+    if (resume !== undefined && existing?.runId !== resume.runId) return;
     if (managerThreadId === null) {
       yield* assignments.recordAdmission(admission, null, "manager_unavailable");
       return;
@@ -486,7 +507,14 @@ const make = Effect.gen(function* () {
       priority === "qa" ||
       (priority === "unblock" && (yield* assignments.unblocksTask(taskId)));
     const observations = yield* providerObservations(projectId);
-    const requested = existing?.modelSelection ?? profile.modelSelection;
+    if (check !== undefined && !check.checkoutValid) {
+      yield* assignments.recordAdmission(admission, null, "checkpoint_unavailable");
+      return;
+    }
+    const pinned = existing !== undefined && resume === undefined;
+    const requested = pinned
+      ? (existing.modelSelection ?? profile.modelSelection)
+      : profile.modelSelection;
     const primary = yield* evaluateCandidate(
       observations,
       profile,
@@ -496,10 +524,10 @@ const make = Effect.gen(function* () {
         alternative:
           requested.instanceId !== profile.modelSelection.instanceId ||
           requested.model !== profile.modelSelection.model,
-        pinned: existing !== undefined,
+        pinned,
       },
     );
-    const alternatives = existing
+    const alternatives = pinned
       ? []
       : yield* Effect.forEach(profile.alternativeModelSelections ?? [], (selection) =>
           evaluateCandidate(observations, profile, task.value.delivery, selection, {
@@ -507,7 +535,25 @@ const make = Effect.gen(function* () {
             pinned: false,
           }),
         );
-    const candidates = [primary, ...alternatives];
+    const candidates = [primary, ...alternatives].map((candidate) => {
+      const capacity = candidate.capacity;
+      if (
+        resume?.reason !== "quota" ||
+        candidate.selection.instanceId !== existing?.modelSelection?.instanceId ||
+        (capacity.band !== "ordinary" && capacity.band !== "reserved") ||
+        (capacity.window !== undefined &&
+          Date.parse(capacity.window.observedAt) > Date.parse(resume.requestedAt))
+      )
+        return candidate;
+      return {
+        selection: candidate.selection,
+        capacity: {
+          ...capacity,
+          band: "unknown",
+          reason: "quota_stale",
+        } satisfies AgentProviderCapacity,
+      };
+    });
     const selected = candidates
       .filter(
         ({ capacity }) =>
@@ -529,7 +575,11 @@ const make = Effect.gen(function* () {
       return;
     }
     yield* assignments.recordAdmission(admission, null);
-    const claimed = yield* Effect.result(assignments.claim(admission, selected.selection));
+    const claimed = yield* Effect.result(
+      resume !== undefined && existing !== undefined
+        ? assignments.claimResume(existing, resume, selected.selection)
+        : assignments.claim(admission, selected.selection),
+    );
     if (claimed._tag === "Success") return admission;
     const { failure } = claimed;
     if (!isAssignmentRejection(failure) || !isWaitReason(failure.reason)) return yield* failure;
@@ -542,7 +592,27 @@ const make = Effect.gen(function* () {
       return;
     }
     for (const { id, managerThreadId } of yield* assignments.listPendingAdmissions) {
-      const admission = yield* tryClaim(id, managerThreadId);
+      const pending = Option.getOrUndefined(yield* assignments.getPendingSuspension(id));
+      const suspension = pending?.checkpoint == null ? undefined : pending;
+      const checkpoint =
+        suspension?.checkpoint ??
+        Option.getOrUndefined(yield* assignments.getResumeSource(id))?.checkpoint;
+      let admission: AgentAssignmentAdmission | undefined;
+      if (checkpoint === undefined) {
+        admission = yield* tryClaim(id, managerThreadId);
+      } else {
+        const assignment = Option.getOrUndefined(yield* assignments.getAssignment(id));
+        if (assignment === undefined) continue;
+        const records = yield* orchestrator
+          .getThreadRecords(assignment.threadId, [])
+          .pipe(Effect.option);
+        const claim = (checkoutValid: boolean) =>
+          tryClaim(id, managerThreadId, { suspension, checkoutValid });
+        admission = yield* Option.match(records, {
+          onNone: () => claim(false),
+          onSome: ({ thread }) => suspensions.withResumeCheckout(checkpoint, thread, claim),
+        });
+      }
       if (admission === undefined) continue;
       const launch = yield* Effect.result(orchestrator.launchAgentAssignment(id));
       if (launch._tag === "Success") {
@@ -634,7 +704,11 @@ const make = Effect.gen(function* () {
     input: AgentTeamManagerWrite,
   ) {
     const result = yield* prepareWrite(managerThreadId, input);
-    if (input.action === "request_suspension" || input.action === "withdraw_suspension") {
+    if (
+      input.action === "request_suspension" ||
+      input.action === "withdraw_suspension" ||
+      input.action === "resume_assignment"
+    ) {
       yield* wakeQueue;
     }
     if (

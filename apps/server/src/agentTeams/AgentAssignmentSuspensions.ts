@@ -1,4 +1,7 @@
-import type { AgentAssignmentSuspension } from "@t3tools/contracts/agentAssignment";
+import type {
+  AgentAssignmentSuspension,
+  AgentSuspensionCheckpoint,
+} from "@t3tools/contracts/agentAssignment";
 import { CheckpointRef, CommandId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2AppThread,
@@ -20,12 +23,18 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import * as AgentAssignments from "./AgentAssignments.ts";
 
 export class AgentAssignmentSuspensions extends Context.Service<
   AgentAssignmentSuspensions,
   {
+    readonly withResumeCheckout: <A, E, R>(
+      checkpoint: AgentSuspensionCheckpoint,
+      thread: OrchestrationV2AppThread,
+      proceed: (valid: boolean) => Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
     readonly advance: (
       request: AgentAssignmentSuspension,
       thread: OrchestrationV2AppThread,
@@ -47,6 +56,7 @@ const make = Effect.gen(function* () {
   const settleScripts = yield* PendingSettleScripts.PendingSettleScripts;
   const checkpoints = yield* CheckpointStore.CheckpointStore;
   const fs = yield* FileSystem.FileSystem;
+  const git = yield* GitVcsDriver.GitVcsDriver;
 
   const occupies = (root: string, target: string) => {
     if (isSameOrInsideProjectPath(root, target)) return Effect.succeed(true);
@@ -72,6 +82,53 @@ const make = Effect.gen(function* () {
         return true;
     }
     return false;
+  });
+
+  const withResumeCheckout: AgentAssignmentSuspensions["Service"]["withResumeCheckout"] = Effect.fn(
+    "AgentAssignmentSuspensions.withResumeCheckout",
+  )(function* (checkpoint, thread, proceed) {
+    const project = yield* projects
+      .getShell(thread.projectId)
+      .pipe(Effect.option, Effect.map(Option.flatten));
+    if (
+      Option.isNone(project) ||
+      (thread.worktreePath ?? project.value.workspaceRoot) !== checkpoint.worktreePath
+    )
+      return yield* proceed(false);
+    const root = yield* fs.realPath(checkpoint.worktreePath).pipe(Effect.option);
+    if (Option.isNone(root)) return yield* proceed(false);
+    return yield* withWorkspaceLease(
+      root.value,
+      Effect.gen(function* () {
+        const valid = yield* Effect.gen(function* () {
+          if (yield* workspaceInUse(thread.id, root.value)) return false;
+          if (
+            !(yield* checkpoints.hasCheckpointRef({
+              cwd: root.value,
+              checkpointRef: checkpoint.ref,
+            }))
+          )
+            return false;
+          const rootAtGit = yield* git.execute({
+            cwd: root.value,
+            operation: "AgentAssignmentSuspensions.verifyCheckout",
+            args: ["rev-parse", "--show-toplevel"],
+          });
+          if (
+            rootAtGit.stdoutTruncated ||
+            (yield* fs.realPath(rootAtGit.stdout.trim())) !== root.value
+          )
+            return false;
+          const base = yield* git.resolveCommit({
+            cwd: root.value,
+            revision: `${checkpoint.ref}^1`,
+          });
+          const head = yield* git.resolveCommit({ cwd: root.value, revision: "HEAD" });
+          return base.commitSha === head.commitSha;
+        }).pipe(Effect.orElseSucceed(() => false));
+        return yield* proceed(valid);
+      }),
+    );
   });
 
   const advance: AgentAssignmentSuspensions["Service"]["advance"] = Effect.fn(
@@ -202,7 +259,7 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return AgentAssignmentSuspensions.of({ advance });
+  return AgentAssignmentSuspensions.of({ advance, withResumeCheckout });
 });
 
 export const layer = Layer.effect(AgentAssignmentSuspensions, make);

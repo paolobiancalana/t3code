@@ -568,6 +568,7 @@ const migrationEntries = [
     "AgentSuspensionCheckpoints",
     () => import("./Migrations/199_AgentSuspensionCheckpoints.ts"),
   ],
+  [200, "AgentAssignmentResumes", () => import("./Migrations/200_AgentAssignmentResumes.ts")],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
