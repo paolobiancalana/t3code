@@ -2868,8 +2868,13 @@ const make = Effect.gen(function* () {
     ) {
       return yield* refuse("GitHub must report passing checks for the approved commit.");
     }
-    if (change.mergeCapabilities.merge) return "merge" as const;
-    if (change.mergeCapabilities.squash) return "squash" as const;
+    const requiredCurrentBaseBranch = change.baseBranch;
+    if (change.mergeCapabilities.merge) {
+      return { mergeMethod: "merge", requiredCurrentBaseBranch } as const;
+    }
+    if (change.mergeCapabilities.squash) {
+      return { mergeMethod: "squash", requiredCurrentBaseBranch } as const;
+    }
     return yield* refuse(
       "Candidate integration requires a merge or squash strategy that preserves the verified tree.",
     );
@@ -2995,9 +3000,9 @@ const make = Effect.gen(function* () {
                   ? pinnedHead(project, input, "runAction", viewer.headSha)
                   : Effect.succeed(candidate.commitSha),
               removeAgentCreditsOnMerge: mergeSettings,
-              candidateMethod: checkMergeCandidate(project, input, candidate),
+              candidateMerge: checkMergeCandidate(project, input, candidate),
             }).pipe(
-              Effect.flatMap(({ expectedHeadSha, removeAgentCreditsOnMerge, candidateMethod }) =>
+              Effect.flatMap(({ expectedHeadSha, removeAgentCreditsOnMerge, candidateMerge }) =>
                 project.api
                   .runAction({
                     cwd: project.project.workspaceRoot,
@@ -3011,11 +3016,11 @@ const make = Effect.gen(function* () {
                       ? {}
                       : { expectedStackHeads: input.expectedStackHeads }),
                     ...(expectedHeadSha === undefined ? {} : { expectedHeadSha }),
-                    ...(candidateMethod === undefined
+                    ...(candidateMerge === undefined
                       ? input.mergeMethod === undefined
                         ? {}
                         : { mergeMethod: input.mergeMethod }
-                      : { mergeMethod: candidateMethod, requireImmediateMerge: true }),
+                      : candidateMerge),
                     ...(input.updateMethod === undefined
                       ? {}
                       : { updateMethod: input.updateMethod }),

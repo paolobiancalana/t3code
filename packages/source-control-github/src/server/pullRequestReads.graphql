@@ -1026,6 +1026,7 @@ query PullRequestActionState(
   $number: Int!
   $headRef: String!
   $branchRules: Boolean!
+  $candidateGate: Boolean! = false
 ) {
   repository(owner: $owner, name: $name) {
     ...RepositoryMergeMethods
@@ -1038,6 +1039,15 @@ query PullRequestActionState(
       baseRef {
         compare(headRef: $headRef) @skip(if: $branchRules) {
           behindBy
+        }
+        candidateComparison: compare(headRef: $headRef) @include(if: $candidateGate) {
+          behindBy
+        }
+        branchProtectionRule @include(if: $candidateGate) {
+          isAdminEnforced
+          requiresStatusChecks
+          requiresStrictStatusChecks
+          requiredStatusCheckContexts
         }
         rules(first: 100) @include(if: $branchRules) {
           ...PullRequestMergeRules

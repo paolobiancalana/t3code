@@ -2898,10 +2898,27 @@ export declare namespace PullRequestMergeMessageLegacy {
   export type Result = typeof PullRequestMergeMessageLegacy.result.Type
 }
 
+/** A branch protection rule. */
+export const BranchProtectionRule = Schema.Struct({
+  /** Can admins override branch protection. */
+  isAdminEnforced: Schema.Boolean,
+  /** Are status checks required to update matching branches. */
+  requiresStatusChecks: Schema.Boolean,
+  /** Are branches required to be up to date before merging. */
+  requiresStrictStatusChecks: Schema.Boolean,
+  /** List of required status check contexts that must pass for commits to be accepted to matching branches. */
+  requiredStatusCheckContexts: Schema.NullOr(Schema.Array(Schema.NullOr(Schema.String)))
+})
+export interface BranchProtectionRule extends Schema.Struct.Type<typeof BranchProtectionRule.fields> {}
+
 /** Represents a Git reference. */
 export const PullRequestActionStateRepositoryPullRequestBaseRefRef = Schema.Struct({
   /** Compares the current ref as a base ref to another head ref, if the comparison can be made. */
   compare: Schema.optionalKey(Schema.NullOr(Comparison)),
+  /** Compares the current ref as a base ref to another head ref, if the comparison can be made. */
+  candidateComparison: Schema.optionalKey(Schema.NullOr(Comparison)),
+  /** Branch protection rules for this ref */
+  branchProtectionRule: Schema.optionalKey(Schema.NullOr(BranchProtectionRule)),
   /** A list of rules from active Repository and Organization rulesets that apply to this ref. */
   rules: Schema.optionalKey(Schema.NullOr(PullRequestMergeRules)),
   /** Branch protection rules that are viewable by non-admins */
@@ -2937,10 +2954,11 @@ export const PullRequestActionState = GraphQL.query("PullRequestActionState", {
       { name: "name", body: "String!" },
       { name: "number", body: "Int!" },
       { name: "headRef", body: "String!" },
-      { name: "branchRules", body: "Boolean!" }
+      { name: "branchRules", body: "Boolean!" },
+      { name: "candidateGate", body: "Boolean!=false" }
     ],
     selections: [
-      { name: "repository", body: ["(owner:$", "owner", " name:$", "name", "){...RepositoryMergeMethods autoMergeAllowed pullRequest(number:$", "number", "){...PullRequestActionFields stack@include(if:$", "branchRules", "){baseRefName}baseRef{compare(headRef:$", "headRef", ")@skip(if:$", "branchRules", "){behindBy}rules(first:100)@include(if:$", "branchRules", "){...PullRequestMergeRules}...PullRequestLinearHistory@include(if:$", "branchRules", ")}}}"] }
+      { name: "repository", body: ["(owner:$", "owner", " name:$", "name", "){...RepositoryMergeMethods autoMergeAllowed pullRequest(number:$", "number", "){...PullRequestActionFields stack@include(if:$", "branchRules", "){baseRefName}baseRef{compare(headRef:$", "headRef", ")@skip(if:$", "branchRules", "){behindBy}candidateComparison:compare(headRef:$", "headRef", ")@include(if:$", "candidateGate", "){behindBy}branchProtectionRule@include(if:$", "candidateGate", "){isAdminEnforced requiresStatusChecks requiresStrictStatusChecks requiredStatusCheckContexts}rules(first:100)@include(if:$", "branchRules", "){...PullRequestMergeRules}...PullRequestLinearHistory@include(if:$", "branchRules", ")}}}"] }
     ],
     fragments: [
       { name: "RepositoryMergeMethods", body: ["on Repository{mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed}"] },
@@ -2954,7 +2972,9 @@ export const PullRequestActionState = GraphQL.query("PullRequestActionState", {
     name: Schema.String,
     number: Shared.Int,
     headRef: Schema.String,
-    branchRules: Schema.Boolean
+    branchRules: Schema.Boolean,
+    /** @default false */
+    candidateGate: Schema.optional(Schema.Boolean)
   },
   result: Schema.Struct({
     /** Lookup a given repository by the owner and repository name. */

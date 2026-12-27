@@ -1320,7 +1320,7 @@ it.effect("gates team branch merges on the exact GitHub head and its checks", ()
     assert.equal(merged.headSha, commitSha);
     assert.lengthOf(writes, 1);
     assert.equal(writes[0]?.expectedHeadSha, commitSha);
-    assert.isTrue(writes[0]?.requireImmediateMerge);
+    assert.equal(writes[0]?.requiredCurrentBaseBranch, "main");
   }),
 );
 

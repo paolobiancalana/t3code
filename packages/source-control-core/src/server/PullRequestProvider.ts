@@ -666,8 +666,8 @@ export interface PullRequestProviderApi {
       readonly expectedStackHeads?: ReadonlyArray<PullRequestStackHead>;
       /** Hosts that can pin a merge to a head commit do; the caller has already checked it. */
       readonly expectedHeadSha?: string;
-      /** Decline queueing or auto-merge when the authorization is for an immediate merge only. */
-      readonly requireImmediateMerge?: true;
+      /** An immediate candidate merge must target this branch under a host-enforced up-to-date rule. */
+      readonly requiredCurrentBaseBranch?: string;
       readonly removeAgentCreditsOnMerge?: boolean;
       readonly mergeMethod?: PullRequestMergeMethod;
       readonly updateMethod?: PullRequestUpdateMethod;

@@ -2207,6 +2207,12 @@ layer("GitHubPullRequestApi.layer", (it) => {
       },
     },
   });
+  const strictCandidateProtection = {
+    isAdminEnforced: true,
+    requiresStatusChecks: true,
+    requiresStrictStatusChecks: true,
+    requiredStatusCheckContexts: ["Unit tests"],
+  };
 
   it.effect.each([true, false])(
     "detects the PR schema when a proxy blocks /meta (legacy: %s)",
@@ -2333,7 +2339,12 @@ layer("GitHubPullRequestApi.layer", (it) => {
           "query PullRequestActionState",
           actionState({
             mergeStateStatus: action === "merge" ? "CLEAN" : "BLOCKED",
-            baseRef: { compare: null, rules: branchRules([pullRequestRule("SQUASH")]) },
+            baseRef: {
+              compare: null,
+              candidateComparison: { behindBy: 0 },
+              branchProtectionRule: strictCandidateProtection,
+              rules: branchRules([pullRequestRule("SQUASH")]),
+            },
           }),
         ]);
         const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
@@ -2351,13 +2362,70 @@ layer("GitHubPullRequestApi.layer", (it) => {
           ...pullRequestInput,
           action,
           expectedHeadSha: "reviewed",
-          ...(action === "merge" ? { requireImmediateMerge: true } : {}),
+          ...(action === "merge" ? { requiredCurrentBaseBranch: "main" } : {}),
         });
+        if (action === "merge") {
+          expect(variablesOf("query PullRequestActionState").at(-1)).toMatchObject({
+            candidateGate: true,
+          });
+        }
         expect(
           variablesOf(action === "merge" ? "mergePullRequest(" : "enablePullRequestAutoMerge("),
         ).toEqual([
           { input: { pullRequestId: "PR_7", mergeMethod: "SQUASH", expectedHeadOid: "reviewed" } },
         ]);
+      }),
+  );
+
+  it.effect.each([
+    { protection: null, behindBy: 0, branch: "main", reason: "unprotected" },
+    {
+      protection: { ...strictCandidateProtection, requiresStrictStatusChecks: false },
+      behindBy: 0,
+      branch: "main",
+      reason: "unprotected",
+    },
+    {
+      protection: { ...strictCandidateProtection, isAdminEnforced: false },
+      behindBy: 0,
+      branch: "main",
+      reason: "unprotected",
+    },
+    {
+      protection: { ...strictCandidateProtection, requiredStatusCheckContexts: [] },
+      behindBy: 0,
+      branch: "main",
+      reason: "unprotected",
+    },
+    { protection: strictCandidateProtection, behindBy: 1, branch: "main", reason: "behind" },
+    { protection: strictCandidateProtection, behindBy: null, branch: "main", reason: "behind" },
+    { protection: strictCandidateProtection, behindBy: 0, branch: "other", reason: "retargeted" },
+  ])(
+    "refuses candidate merge when the last GitHub read reports $reason ($branch, $behindBy)",
+    ({ protection, behindBy, branch, reason }) =>
+      Effect.gen(function* () {
+        route([
+          "query PullRequestActionState",
+          actionState({
+            baseRefName: branch,
+            mergeStateStatus: "CLEAN",
+            baseRef: {
+              branchProtectionRule: protection,
+              candidateComparison: behindBy === null ? null : { behindBy },
+            },
+          }),
+        ]);
+        const api = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+        const error = yield* Effect.flip(
+          api.runPullRequestAction({
+            ...pullRequestInput,
+            action: "merge",
+            expectedHeadSha: "reviewed",
+            requiredCurrentBaseBranch: "main",
+          }),
+        );
+        expect(error).toMatchObject({ _tag: "GitHubCandidateBaseError", reason, branch: "main" });
+        expect(variablesOf("mergePullRequest(")).toEqual([]);
       }),
   );
 
@@ -2497,7 +2565,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
           ...pullRequestInput,
           action: "merge",
           expectedHeadSha: "reviewed",
-          requireImmediateMerge: true,
+          requiredCurrentBaseBranch: "main",
         }),
       );
       expect(refused._tag).toBe("GitHubImmediateMergeRefusedError");

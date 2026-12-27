@@ -380,8 +380,25 @@ class GitHubImmediateMergeRefusedError extends Schema.TaggedError<GitHubImmediat
   }
 }
 
+class GitHubCandidateBaseError extends Schema.TaggedError<GitHubCandidateBaseError>()(
+  "GitHubCandidateBaseError",
+  { branch: Schema.String, reason: Schema.Literals(["retargeted", "unprotected", "behind"]) },
+) {
+  override get message(): string {
+    switch (this.reason) {
+      case "retargeted":
+        return `The pull request's destination changed from ${this.branch}. Start integration again.`;
+      case "unprotected":
+        return `GitHub must enforce required status checks on an up-to-date ${this.branch}, including for administrators.`;
+      case "behind":
+        return `The candidate must include the current ${this.branch}. Publish and verify the updated commit.`;
+    }
+  }
+}
+
 export type GitHubPullRequestApiError =
   | GitHubBranchDeletionRefusedError
+  | GitHubCandidateBaseError
   | GitHubImmediateMergeRefusedError
   | GitHubMergeMethodUnavailableError
   | GitHubStackActionError
@@ -991,7 +1008,7 @@ export class GitHubPullRequestApi extends Context.Service<
       readonly stackNumber?: number;
       readonly expectedStackHeads?: ReadonlyArray<PullRequestStackHead>;
       readonly expectedHeadSha?: string;
-      readonly requireImmediateMerge?: true;
+      readonly requiredCurrentBaseBranch?: string;
       readonly removeAgentCreditsOnMerge?: boolean;
       readonly mergeMethod?: PullRequestMergeMethod;
       readonly updateMethod?: PullRequestUpdateMethod;
@@ -3770,6 +3787,7 @@ export const make = Effect.gen(function* () {
                 .PullRequestActionState({
                   ...variables,
                   branchRules: action === "merge" || action === "enable-auto-merge",
+                  ...(input.requiredCurrentBaseBranch === undefined ? {} : { candidateGate: true }),
                 })
                 .pipe(toleratingMissingPullRef(decodePullRequestActionState))
             : client
@@ -3844,11 +3862,33 @@ export const make = Effect.gen(function* () {
             );
         }
         const ready = IMMEDIATELY_MERGEABLE.has(state.mergeStateStatus);
-        if (
-          input.requireImmediateMerge &&
-          (state.isMergeQueueEnabled || !ready || state.stack != null)
-        ) {
-          return yield* new GitHubImmediateMergeRefusedError({ branch: state.baseRefName });
+        if (input.requiredCurrentBaseBranch !== undefined) {
+          const branch = input.requiredCurrentBaseBranch;
+          if (state.baseRefName !== branch) {
+            return yield* new GitHubCandidateBaseError({ branch, reason: "retargeted" });
+          }
+          if (state.isMergeQueueEnabled || state.stack != null) {
+            return yield* new GitHubImmediateMergeRefusedError({ branch });
+          }
+          const base = state.baseRef;
+          const rule = base && "branchProtectionRule" in base ? base.branchProtectionRule : null;
+          // MergePullRequest pins only the head. GitHub must enforce base freshness during the write.
+          if (
+            rule?.isAdminEnforced !== true ||
+            !rule.requiresStatusChecks ||
+            !rule.requiresStrictStatusChecks ||
+            !rule.requiredStatusCheckContexts?.length
+          ) {
+            return yield* new GitHubCandidateBaseError({ branch, reason: "unprotected" });
+          }
+          if (!(
+            base &&
+            "candidateComparison" in base &&
+            base.candidateComparison?.behindBy === 0
+          )) {
+            return yield* new GitHubCandidateBaseError({ branch, reason: "behind" });
+          }
+          if (!ready) return yield* new GitHubImmediateMergeRefusedError({ branch });
         }
         if (state.isMergeQueueEnabled && (ready || !repository.autoMergeAllowed)) {
           return yield* client
