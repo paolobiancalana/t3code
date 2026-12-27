@@ -1,1 +1,1 @@
-export const integrationGateFixture = 1;
+export const integrationGateFixture = 2;
