@@ -1,0 +1,14 @@
+name: T3 integration gate fixture
+on:
+  pull_request:
+    branches: ['qa/t3-agent-gate-20261227-074349']
+permissions:
+  contents: read
+jobs:
+  isolated-fixture:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - run: node verify.mjs
